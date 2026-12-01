@@ -4,70 +4,70 @@ declare(strict_types=1);
 namespace PiwigoPrivacy;
 
 /**
- * Idempotent URL helper used ONLY when standalone PHP delivery mode (or explicit URL rewriting)
- * or Piwigo-private_share token propagation is active. Never wraps SrcImage in a proxy.
+ * Idempotent URL helper used ONLY when standalone PHP delivery mode (or explicit URL rewriting),
+ * Piwigo-private_share (?pshare=), or notification (?auth=) token propagation is active.
  */
 final class UrlRewriter
 {
-    public static function modifyUrl(string $url, int|string|null $id, Config $config, string $rootUrl): string
-    {
-        if ($url === '' || str_contains($url, 'action.php')) {
+    public static function modifyUrl(
+        string $url,
+        mixed $id,
+        Config $config,
+        string $rootUrl,
+        string $absoluteRootUrl = '',
+    ): string {
+        if (!$config->rewriteUrls || $url === '' || str_contains($url, 'action.php')) {
             return $url;
         }
 
-        // Never rewrite theme/plugin static icons ($id === null) or remote CDNs.
-        if ($id === null || $id === '' || !is_numeric((string) $id)) {
-            return $url;
+        // Never rewrite theme/plugin static icons or invalid IDs (QA-002, BUG-008).
+        $intId = 0;
+        if (is_int($id)) {
+            $intId = $id;
+        } elseif (is_string($id) && preg_match('/^[1-9]\d*$/', $id) === 1) {
+            $intId = (int) $id;
         }
-        $intId = (int) $id;
         if ($intId <= 0) {
             return $url;
         }
 
-        $getFragment = 'plugins/' . $config->pluginDirName . '/get.php?';
-        if (str_contains($url, $getFragment)) {
-            return $url;
-        }
+        return PathAndUrlPolicy::withPreservedFragment(
+            $url,
+            static function (string $coreUrl) use ($intId, $config, $rootUrl, $absoluteRootUrl): string {
+                if (preg_match('#(?:^|/)plugins/[^/]+/get\.php\?#', $coreUrl) === 1) {
+                    return $coreUrl;
+                }
 
-        [$prefixRoot, $rel] = self::splitRootPrefix($url, $rootUrl);
-        if ($prefixRoot === null) {
-            // Remote external URL outside gallery root.
-            return $url;
-        }
+                [$prefixRoot, $rel] = PathAndUrlPolicy::splitGalleryUrl($coreUrl, $rootUrl, $absoluteRootUrl);
+                if ($prefixRoot === null) {
+                    return $coreUrl;
+                }
 
-        // Prevent double-rewriting legacy /<id>/... prefix URLs (including custom upload_dir roots).
-        $quotedRoots = array_map(
-            static fn (string $r): string => preg_quote($r, '#'),
-            $config->getAllowedMediaRoots(true)
+                if (RequestParser::isLegacyPrefixedPath($rel, $config)) {
+                    return $coreUrl;
+                }
+
+                if (str_starts_with($rel, '../') && $config->uploadDir !== null && str_starts_with($config->uploadDir, '../')) {
+                    $rel = substr($rel, 3);
+                }
+
+                if ($config->mode === Config::MODE_NGINX) {
+                    return $prefixRoot . $intId . '/' . $rel;
+                }
+
+                return $prefixRoot
+                    . 'plugins/' . $config->pluginDirName . '/get.php?img_id=' . $intId
+                    . '&file=' . rawurlencode($rel);
+            }
         );
-        $prefixPattern = '#^\d+/(?:' . implode('|', $quotedRoots) . '|i\.php|i(?:/|\?|$))#';
-        if (preg_match($prefixPattern, $rel) === 1) {
-            return $url;
-        }
-
-        if (!$config->rewriteUrls) {
-            return $url;
-        }
-
-        if (str_starts_with($rel, '../') && $config->uploadDir !== null && str_starts_with($config->uploadDir, '../')) {
-            $rel = substr($rel, 3);
-        }
-
-        if ($config->mode === Config::MODE_NGINX) {
-            return $prefixRoot . $intId . '/' . $rel;
-        }
-
-        return $prefixRoot
-            . 'plugins/' . $config->pluginDirName . '/get.php?img_id=' . $intId
-            . '&file=' . rawurlencode($rel);
     }
 
-    public static function isExternalUrl(string $url, string $rootUrl): bool
+    public static function isExternalUrl(string $url, string $rootUrl, string $absoluteRootUrl = ''): bool
     {
         if ($url === '') {
             return false;
         }
-        return self::splitRootPrefix($url, $rootUrl)[0] === null;
+        return PathAndUrlPolicy::splitGalleryUrl($url, $rootUrl, $absoluteRootUrl)[0] === null;
     }
 
     /**
@@ -75,61 +75,74 @@ final class UrlRewriter
      */
     public static function appendPshareToken(string $url, string $pshareKey): string
     {
-        if ($url === '' || preg_match('/^[a-zA-Z0-9]{30}$/', $pshareKey) !== 1) {
+        if ($url === '' || preg_match(RequestParser::PSHARE_KEY_REGEX, $pshareKey) !== 1) {
             return $url;
         }
-        if (preg_match('/(?:^|[?&])pshare=/', $url) === 1) {
-            return $url;
-        }
-        $separator = str_contains($url, '?') ? '&' : '?';
-        return $url . $separator . 'pshare=' . $pshareKey;
+
+        return PathAndUrlPolicy::withPreservedFragment(
+            $url,
+            static function (string $coreUrl) use ($pshareKey): string {
+                if (preg_match('/(?:^|[?&])pshare=/', $coreUrl) === 1) {
+                    return $coreUrl;
+                }
+                $separator = str_contains($coreUrl, '?') ? '&' : '?';
+                return $coreUrl . $separator . 'pshare=' . $pshareKey;
+            }
+        );
     }
 
     /**
-     * Splits a URL into [$rootPrefixForPrepend, $relativePathWithinGallery],
-     * or [null, $url] if the URL points to a different host.
-     *
-     * @return array{0: ?string, 1: string}
+     * Appends a stateless Piwigo ?auth= token (e.g. notification email media links).
      */
-    private static function splitRootPrefix(string $url, string $rootUrl): array
+    public static function appendAuthToken(string $url, string $authKey): string
     {
-        if ($rootUrl !== '' && str_starts_with($url, $rootUrl)) {
-            $rel = self::stripLeadingDotSlash(substr($url, strlen($rootUrl)));
-            if ($rootUrl === './') {
-                return ['./', $rel];
+        if ($url === '' || preg_match('/^[a-zA-Z0-9:_-]{16,128}$/', $authKey) !== 1) {
+            return $url;
+        }
+
+        return PathAndUrlPolicy::withPreservedFragment(
+            $url,
+            static function (string $coreUrl) use ($authKey): string {
+                if (preg_match('/(?:^|[?&])auth=/', $coreUrl) === 1) {
+                    return $coreUrl;
+                }
+                $separator = str_contains($coreUrl, '?') ? '&' : '?';
+                return $coreUrl . $separator . 'auth=' . rawurlencode($authKey);
             }
-            return [rtrim($rootUrl, '/') . '/', $rel];
-        }
-
-        if (preg_match('#^https?://#i', $url) === 1 || str_starts_with($url, 'data:')) {
-            return [null, $url];
-        }
-
-        $rootPathOnly = parse_url($rootUrl, PHP_URL_PATH);
-        if (is_string($rootPathOnly) && $rootPathOnly !== '' && $rootPathOnly !== '/') {
-            $normalizedRootPath = '/' . trim($rootPathOnly, '/') . '/';
-            if (str_starts_with($url, $normalizedRootPath)) {
-                $rel = self::stripLeadingDotSlash(substr($url, strlen($normalizedRootPath)));
-                return [rtrim($rootUrl, '/') . '/', $rel];
-            }
-        }
-
-        $rel = self::stripLeadingDotSlash($url);
-
-        if ($rootUrl === './') {
-            return ['./', $rel];
-        }
-        if ($rootUrl === '' || $rootUrl === '/') {
-            return [$rootUrl === '/' ? '/' : '', $rel];
-        }
-        return [rtrim($rootUrl, '/') . '/', $rel];
+        );
     }
 
-    private static function stripLeadingDotSlash(string $path): string
-    {
-        while (str_starts_with($path, './')) {
-            $path = substr($path, 2);
+    /**
+     * Unified helper applying URL rewriting (when enabled) plus ?pshare= and ?auth= token propagation.
+     */
+    public static function transformGalleryUrl(
+        string $url,
+        mixed $id,
+        Config $config,
+        string $rootUrl,
+        string $absoluteRootUrl = '',
+        ?string $pshareKey = null,
+        ?string $authKey = null,
+    ): string {
+        if ($url === '') {
+            return $url;
         }
-        return ltrim($path, '/');
+
+        if ($config->rewriteUrls) {
+            $url = self::modifyUrl($url, $id, $config, $rootUrl, $absoluteRootUrl);
+        }
+
+        if (str_contains($url, 'action.php') || self::isExternalUrl($url, $rootUrl, $absoluteRootUrl)) {
+            return $url;
+        }
+
+        if ($pshareKey !== null && $pshareKey !== '') {
+            $url = self::appendPshareToken($url, $pshareKey);
+        }
+        if ($authKey !== null && $authKey !== '') {
+            $url = self::appendAuthToken($url, $authKey);
+        }
+
+        return $url;
     }
 }
