@@ -7,7 +7,7 @@ use Tester\Assert;
 
 // Spins up an isolated temporary Piwigo filesystem tree around the real get.php entrypoint
 // and executes real PHP subprocesses to verify bootstrap ordering & exit behavior.
-$tmpPiwigo = sys_get_temp_dir() . '/pwg_priv_sub_' . bin2hex(random_bytes(4));
+$tmpPiwigo = __DIR__ . '/.sub_pwg_' . bin2hex(random_bytes(4));
 mkdir($tmpPiwigo . '/include', 0755, true);
 mkdir($tmpPiwigo . '/upload/2026/11', 0755, true);
 mkdir($tmpPiwigo . '/plugins/piwigo_privacy', 0755, true);
@@ -18,7 +18,7 @@ file_put_contents($tmpPiwigo . '/upload/2026/11/sample.jpg', 'IMGDATA');
 file_put_contents($tmpPiwigo . '/upload/2026/11/level4.jpg', 'LVL4DATA');
 file_put_contents($tmpPiwigo . '/upload/2026/11/level8.jpg', 'LVL8DATA');
 
-$symlinkedPluginTarget = sys_get_temp_dir() . '/pwg_priv_target_' . bin2hex(random_bytes(4));
+$symlinkedPluginTarget = __DIR__ . '/.sub_sym_' . bin2hex(random_bytes(4));
 mkdir($symlinkedPluginTarget, 0755, true);
 copy(__DIR__ . '/../get.php', $symlinkedPluginTarget . '/get.php');
 symlink(realpath(__DIR__ . '/../include'), $symlinkedPluginTarget . '/include');
@@ -51,10 +51,38 @@ $conf = [
     'data_location' => '_data/',
     'picture_ext' => ['jpg', 'png', 'webp'],
     'file_ext' => ['jpg', 'png', 'webp'],
+    'gallery_locked' => !empty($_ENV['MOCK_GALLERY_LOCKED']),
 ];
 $user = !empty($_ENV['MOCK_COOKIE_USER'])
     ? ['id' => 5, 'level' => 4, 'enabled_high' => 'true']
     : ['id' => 2, 'level' => 0, 'enabled_high' => 'false'];
+
+$pwg_event_handlers = [];
+function add_event_handler(string $e, callable|string $fn, int $p = 50): void {
+    $GLOBALS['pwg_event_handlers'][$e][$p][] = $fn;
+}
+function trigger_notify(string $e, mixed ...$a): void {
+    if (empty($GLOBALS['pwg_event_handlers'][$e])) {
+        return;
+    }
+    ksort($GLOBALS['pwg_event_handlers'][$e]);
+    foreach ($GLOBALS['pwg_event_handlers'][$e] as $list) {
+        foreach ($list as $fn) {
+            $fn(...$a);
+        }
+    }
+}
+if (!empty($_ENV['MOCK_PLUGIN_INACTIVE'])) {
+    $pwg_loaded_plugins = ['other_plugin' => ['id' => 'other_plugin']];
+} else {
+    $pwg_loaded_plugins = [
+        'piwigo_privacy' => ['id' => 'piwigo_privacy'],
+        'piwigo_privacy_sym' => ['id' => 'piwigo_privacy_sym'],
+    ];
+    if (is_file(PHPWG_ROOT_PATH . 'plugins/piwigo_privacy/main.inc.php')) {
+        include_once PHPWG_ROOT_PATH . 'plugins/piwigo_privacy/main.inc.php';
+    }
+}
 
 function check_status(int $lvl): void {}
 function is_autorize_status(int $lvl): bool { return true; }
@@ -62,7 +90,9 @@ function is_admin(): bool { return ($GLOBALS['user']['id'] ?? 2) === 1; }
 function is_a_guest(): bool { return ($GLOBALS['user']['id'] ?? 2) === 2; }
 function get_boolean(mixed $v): bool { return $v === true || $v === 'true'; }
 function get_absolute_root_url(bool $s = true): string {
-    // Emulate Piwigo core cookie_path() behavior: only strips /plugins/<dir>/ when PHPWG_ROOT_PATH starts with '../'.
+    if (!empty($_ENV['MOCK_SUBPATH_ROOT'])) {
+        return 'https://gallery.example.com/piwigo/';
+    }
     if (str_starts_with(PHPWG_ROOT_PATH, '../')) {
         return '/';
     }
@@ -83,11 +113,10 @@ function auth_key_login(string $h, bool $b = false): bool {
 }
 function build_user(int $uid, bool $c = true): array {
     if ($uid === 1) {
-        return ['id' => 1, 'level' => 8, 'enabled_high' => 'true'];
+        return ['id' => 1, 'level' => 8, 'enabled_high' => 'true', 'forbidden_categories' => '', 'image_access_type' => 'NOT IN', 'image_access_list' => ''];
     }
-    return ['id' => $uid, 'level' => 4, 'enabled_high' => 'true'];
+    return ['id' => $uid, 'level' => 4, 'enabled_high' => 'true', 'forbidden_categories' => '', 'image_access_type' => 'NOT IN', 'image_access_list' => ''];
 }
-function trigger_notify(string $e, mixed ...$a): void {}
 function get_sql_condition_FandF(array $f, ?string $p = null): string { return ''; }
 function pwg_query(string $q): array {
     if (str_contains($q, 'FROM `piwigo_images`')) {
@@ -123,14 +152,22 @@ final class ImageStdParams {
 }
 final class SrcImage {
     public function __construct(public array $i) {}
-    public function is_original(): bool { return true; }
+    public function is_original(): int { return 1; }
 }
 final class DerivativeImage {
     public static function get_one(string $t, SrcImage $s): self { return new self(); }
     public function same_as_source(): bool { return true; }
 }
+
+// Emulate Piwigo user.inc.php:143 + common.inc.php:316 gallery_locked exit!
+trigger_notify('user_init');
+if ($conf['gallery_locked'] && !is_admin()) {
+    echo 'RAW_COMMON_HTML_LOCKED';
+    exit;
+}
 PHP;
 
+copy(__DIR__ . '/../main.inc.php', $tmpPiwigo . '/plugins/piwigo_privacy/main.inc.php');
 file_put_contents($tmpPiwigo . '/include/common.inc.php', $mockCommon);
 file_put_contents($tmpPiwigo . '/include/functions_picture.inc.php', "<?php\n");
 
@@ -147,6 +184,7 @@ register_shutdown_function(static function () use ($tmpPiwigo, $symlinkedPluginT
     @rmdir($symlinkedPluginTarget);
     @unlink($tmpPiwigo . '/plugins/piwigo_privacy/include');
     @unlink($tmpPiwigo . '/plugins/piwigo_privacy/get.php');
+    @unlink($tmpPiwigo . '/plugins/piwigo_privacy/main.inc.php');
     @rmdir($tmpPiwigo . '/plugins/piwigo_privacy');
     @rmdir($tmpPiwigo . '/plugins');
     @unlink($tmpPiwigo . '/upload/2026/11/sample.jpg');
@@ -163,7 +201,18 @@ register_shutdown_function(static function () use ($tmpPiwigo, $symlinkedPluginT
 
 $runGet = static function (array $envOverrides, ?string $cwd = null, ?string $scriptPath = null) use ($tmpPiwigo): array {
     $pluginGetDir = $cwd ?? ($tmpPiwigo . '/plugins/piwigo_privacy');
-    $cmd = [PHP_BINARY, '-d', 'variables_order=EGPCS', '-d', 'display_errors=stderr', $scriptPath ?? 'get.php'];
+    $cmd = [PHP_BINARY, '-d', 'variables_order=EGPCS', '-d', 'display_errors=stderr'];
+    $covOut = getenv('PWG_COV_OUT_DIR');
+    $covPrepend = getenv('PWG_COV_PREPEND');
+    if (is_string($covOut) && $covOut !== '' && is_string($covPrepend) && is_file($covPrepend)) {
+        $cmd[] = '-d';
+        $cmd[] = 'pcov.enabled=1';
+        $cmd[] = '-d';
+        $cmd[] = 'pcov.directory=' . realpath(__DIR__ . '/..');
+        $cmd[] = '-d';
+        $cmd[] = 'auto_prepend_file=' . $covPrepend;
+    }
+    $cmd[] = $scriptPath ?? 'get.php';
     $proc = proc_open(
         $cmd,
         [1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
@@ -244,3 +293,36 @@ $resSymlink = $runGet([
 Assert::same(0, $resSymlink['code'], $resSymlink['stderr']);
 Assert::same('', $resSymlink['stderr']);
 Assert::same('{"url":"/_data/i/upload/2026/11/sample-me.jpg"}', $resSymlink['stdout']);
+
+// 6. ISM-005: Fail-closed 503 Service Unavailable when plugin is deactivated in Piwigo Admin.
+$resInactive = $runGet([
+    'REQUEST_URI' => '/piwigo/upload/2026/11/sample.jpg',
+    'SCRIPT_NAME' => '/piwigo/plugins/piwigo_privacy/get.php',
+    'SCRIPT_FILENAME' => $scriptFilename,
+    'MOCK_PLUGIN_INACTIVE' => '1',
+    'MOCK_SUBPATH_ROOT' => '1',
+]);
+Assert::same(0, $resInactive['code'], $resInactive['stderr']);
+Assert::same('Service Unavailable', $resInactive['stdout']);
+
+// 7. SEC-013: gallery_locked allows admin X-PIWIGO-API via early user_init and returns clean 503 to non-admins.
+$resLockedAdmin = $runGet([
+    'REQUEST_URI' => '/upload/2026/11/sample.jpg',
+    'SCRIPT_NAME' => '/plugins/piwigo_privacy/get.php',
+    'SCRIPT_FILENAME' => $scriptFilename,
+    'MOCK_GALLERY_LOCKED' => '1',
+    'HTTP_X_PIWIGO_API' => 'pkid-20261116-abcdef12345678901234:validsecret',
+]);
+Assert::same(0, $resLockedAdmin['code'], $resLockedAdmin['stderr']);
+Assert::same('', $resLockedAdmin['stdout']);
+
+$resLockedGuest = $runGet([
+    'REQUEST_URI' => '/upload/2026/11/sample.jpg',
+    'SCRIPT_NAME' => '/plugins/piwigo_privacy_sym/get.php',
+    'FORCE_SCRIPT_NAME' => '/plugins/piwigo_privacy_sym/get.php',
+    'SCRIPT_FILENAME' => $symScript,
+    'MOCK_GALLERY_LOCKED' => '1',
+], sys_get_temp_dir(), $symScript);
+Assert::same(0, $resLockedGuest['code'], $resLockedGuest['stderr']);
+Assert::same('Service Unavailable', $resLockedGuest['stdout']);
+

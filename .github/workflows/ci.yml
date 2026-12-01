@@ -2,9 +2,12 @@ name: CI
 
 on:
   push:
-    branches: [master, main, modernize-2026]
+    branches: [master, main]
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   php:
@@ -16,204 +19,284 @@ jobs:
         php: ['8.2', '8.3', '8.4', '8.5']
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
       - name: Setup PHP ${{ matrix.php }}
-        uses: shivammathur/setup-php@v2
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962
         with:
           php-version: ${{ matrix.php }}
-          extensions: mbstring, exif, fileinfo, gd, mysqli
-          coverage: none
+          extensions: mbstring, exif, fileinfo, gd, mysqli, intl
+          coverage: ${{ (matrix.php == '8.3' || matrix.php == '8.4') && 'pcov' || 'none' }}
 
       - name: Install Composer dev dependencies
         run: composer install --no-interaction --no-progress
 
-      - name: Syntax check (php -l)
+      - name: Syntax check (php -l across .php and .phpt)
         run: composer lint
 
-      - name: Static analysis (PHPStan level 8)
-        if: matrix.php != '8.5'
+      - name: Static analysis (PHPStan Level 10 + bleedingEdge)
         run: composer phpstan
 
-      - name: Run Nette Tester suite
+      - name: Run Nette Tester suite (default directory)
         run: composer test
 
-  nginx-config:
-    name: Nginx + PHP-FPM End-to-End Perimeter Test
+      - name: Run Nette Tester suite (renamed piwigo_privacy-master directory)
+        run: |
+          cp -a . /tmp/piwigo_privacy-master
+          composer --working-dir=/tmp/piwigo_privacy-master test
+          rm -rf /tmp/piwigo_privacy-master
+
+      - name: Enforce >=95% PCOV statement coverage gate
+        if: matrix.php == '8.3' || matrix.php == '8.4'
+        run: composer test:coverage
+
+  piwigo16-nginx-e2e:
+    name: Piwigo 16.5.0 + MariaDB + Nginx + PHP-FPM E2E
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
-      - name: Install Nginx & PHP-FPM
+      - name: Install Nginx, PHP-FPM, MariaDB & PHP extensions
         run: |
           sudo apt-get update
-          sudo apt-get install -y nginx php-fpm curl
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            nginx php-fpm php-mysql php-gd php-mbstring php-xml php-intl mariadb-server curl git
 
-      - name: Provision mock Piwigo root & configure piwigo-nginx-site
+      - name: Provision real Piwigo 16.5.0 + MariaDB + piwigo-nginx-site
         run: |
-          sudo mkdir -p /var/www/piwigo/{include,upload/2026,galleries,local/config,_data/logs,_data/combined,_data/i,.well-known/acme-challenge,plugins/piwigo_privacy}
-          sudo cp -r ./* /var/www/piwigo/plugins/piwigo_privacy/
-          echo "secret-db" | sudo tee /var/www/piwigo/local/config/database.inc.php >/dev/null
-          echo "secret-log" | sudo tee /var/www/piwigo/_data/logs/test.txt >/dev/null
-          printf "SECRET_JPEG_BYTES" | sudo tee /var/www/piwigo/upload/2026/secret.jpg >/dev/null
-          printf "LVL4_JPEG_BYTES" | sudo tee /var/www/piwigo/upload/2026/lvl4.jpg >/dev/null
-          printf "<svg xmlns='http://www.w3.org/2000/svg'/>" | sudo tee /var/www/piwigo/upload/2026/evil.svg >/dev/null
-          echo "body{}" | sudo tee /var/www/piwigo/_data/combined/app.css >/dev/null
-          echo "acme-ok" | sudo tee /var/www/piwigo/.well-known/acme-challenge/token123 >/dev/null
+          set -euxo pipefail
+          sudo systemctl start mariadb
+          FPM_SVC=$(systemctl list-unit-files 'php*-fpm.service' --no-legend | awk '{print $1}' | head -n1)
+          sudo systemctl start "$FPM_SVC"
 
-          cat <<'EOF' | sudo tee /var/www/piwigo/include/common.inc.php >/dev/null
+          sudo mariadb -e "CREATE DATABASE IF NOT EXISTS piwigo CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+          sudo mariadb -e "CREATE USER IF NOT EXISTS 'piwigo'@'127.0.0.1' IDENTIFIED BY 'piwigo_ci_pass';"
+          sudo mariadb -e "GRANT ALL PRIVILEGES ON piwigo.* TO 'piwigo'@'127.0.0.1'; FLUSH PRIVILEGES;"
+
+          sudo rm -rf /var/www/piwigo
+          sudo git clone --branch 16.5.0 --depth 1 https://github.com/Piwigo/Piwigo.git /var/www/piwigo
+          sudo mkdir -p /var/www/piwigo/{upload/2026,galleries,local/config,_data/logs,_data/combined,_data/i,_data/tmp,.well-known/acme-challenge,plugins/piwigo_privacy}
+          sudo cp -a . /var/www/piwigo/plugins/piwigo_privacy/
+          sudo rm -rf /var/www/piwigo/plugins/piwigo_privacy/{vendor,.git}
+
+          sudo chown -R www-data:www-data /var/www/piwigo
+          echo "acme-ok" | sudo tee /var/www/piwigo/.well-known/acme-challenge/token123 >/dev/null
+          echo "body{}" | sudo tee /var/www/piwigo/_data/combined/app.css >/dev/null
+          echo "secret-log" | sudo tee /var/www/piwigo/_data/logs/test.txt >/dev/null
+
+          # Run official Piwigo 16.5.0 installer against MariaDB
+          sudo -u www-data php -r '
+            chdir("/var/www/piwigo");
+            $_SERVER["REQUEST_METHOD"] = "POST";
+            $_SERVER["HTTP_ACCEPT_LANGUAGE"] = "en_UK";
+            $_SERVER["REMOTE_ADDR"] = "127.0.0.1";
+            $_SERVER["HTTP_HOST"] = "127.0.0.1:8088";
+            $_SERVER["REQUEST_URI"] = "/install.php";
+            $_SERVER["SCRIPT_NAME"] = "/install.php";
+            $_POST = [
+              "install" => "true",
+              "prefix" => "piwigo_",
+              "dbhost" => "127.0.0.1",
+              "dbuser" => "piwigo",
+              "dbpasswd" => "piwigo_ci_pass",
+              "dbname" => "piwigo",
+              "admin_name" => "admin",
+              "admin_pass1" => "AdminPass123!",
+              "admin_pass2" => "AdminPass123!",
+              "admin_mail" => "admin@example.com",
+            ];
+            require "install.php";
+          '
+          test -f /var/www/piwigo/local/config/database.inc.php
+
+          # Configure piwigo_privacy (Nginx X-Accel-Redirect + forced EXIF metadata stripping)
+          cat <<'PHP' | sudo -u www-data tee /var/www/piwigo/local/config/config.inc.php >/dev/null
           <?php
-          define('IMAGES_TABLE', 'piwigo_images');
-          define('CATEGORIES_TABLE', 'piwigo_categories');
-          define('IMAGE_CATEGORY_TABLE', 'piwigo_image_category');
-          define('ACCESS_GUEST', 1);
-          define('IMG_SQUARE', 'square');
-          define('IMG_THUMB', 'thumb');
-          define('IMG_XXSMALL', '2small');
-          define('IMG_XSMALL', 'xsmall');
-          define('IMG_SMALL', 'small');
-          define('IMG_MEDIUM', 'medium');
-          define('IMG_LARGE', 'large');
-          define('IMG_XLARGE', 'xlarge');
-          define('IMG_XXLARGE', 'xxlarge');
-          define('IMG_3XLARGE', '3xlarge');
-          define('IMG_4XLARGE', '4xlarge');
-          define('IMG_CUSTOM', 'custom');
-          $conf = [
-            'piwigo_privacy_redirect_header' => 'X-Accel-Redirect',
-            'data_location' => '_data/',
-            'picture_ext' => ['jpg', 'png', 'webp'],
-            'file_ext' => ['jpg', 'png', 'webp', 'mp4', 'svg'],
-          ];
-          $user = ['id' => 2, 'level' => 0, 'enabled_high' => 'false'];
-          function check_status($lvl) {}
-          function is_autorize_status($lvl) { return true; }
-          function is_admin() { return ($GLOBALS['user']['id'] ?? 2) === 1; }
-          function is_a_guest() { return ($GLOBALS['user']['id'] ?? 2) === 2; }
-          function get_boolean($v) { return $v === true || $v === 'true'; }
-          function get_absolute_root_url($s = true) { return 'http://127.0.0.1:8088/'; }
-          function pwg_db_real_escape_string($s) { return addslashes($s); }
-          function derivative_to_url($t) { return substr($t, 0, 2); }
-          function auth_key_login($h, $b = false) {
-            if ($h === 'pkid-20261116-abcdef12345678901234:citoken') {
-              $GLOBALS['user']['id'] = 1;
-              return true;
-            }
-            if ($h === 'pkid-20261116-useruser123456789012:citokenuser') {
-              $GLOBALS['user']['id'] = 5;
-              return true;
-            }
-            return false;
+          $conf['piwigo_privacy_redirect_header'] = 'X-Accel-Redirect';
+          $conf['piwigo_privacy_strip_metadata'] = true;
+          $conf['graphics_library'] = 'gd';
+          $conf['picture_ext'] = array('jpg', 'jpeg', 'png', 'gif', 'webp');
+          $conf['file_ext'] = array('jpg', 'jpeg', 'png', 'gif', 'webp', 'mp4', 'svg', 'pdf', 'webm', 'vtt');
+          PHP
+
+          # Seed users, private/public albums, API keys, and real media fixtures (JPEG+EXIF, WebP, SVG, MP4, symlink)
+          sudo -u www-data php <<'PHP'
+          <?php
+          $db = new mysqli('127.0.0.1', 'piwigo', 'piwigo_ci_pass', 'piwigo');
+          if ($db->connect_errno) {
+              fwrite(STDERR, $db->connect_error . "\n");
+              exit(1);
           }
-          function build_user($uid, $c = true) {
-            if ($uid === 1) {
-              return ['id' => 1, 'level' => 8, 'enabled_high' => 'true'];
-            }
-            return ['id' => $uid, 'level' => 4, 'enabled_high' => 'true'];
-          }
-          function trigger_notify($e, ...$a) {}
-          function get_sql_condition_FandF($f, $p = null) { return ''; }
-          function pwg_query($q) {
-            if (strpos($q, 'FROM `piwigo_images`') !== false) {
-              if (strpos($q, 'evil.svg') !== false) {
-                return [['id' => 8, 'path' => './upload/2026/evil.svg', 'width' => 100, 'height' => 100, 'level' => 8]];
-              }
-              if (strpos($q, 'lvl4.jpg') !== false) {
-                return [['id' => 9, 'path' => './upload/2026/lvl4.jpg', 'width' => 500, 'height' => 400, 'level' => 4]];
-              }
-              if (strpos($q, 'missing.jpg') !== false) {
-                return [['id' => 10, 'path' => './upload/2026/missing.jpg', 'width' => 500, 'height' => 400, 'level' => 0]];
-              }
-              return [['id' => 7, 'path' => './upload/2026/secret.jpg', 'width' => 500, 'height' => 400, 'level' => 8]];
-            }
-            return [['1' => 1]];
-          }
-          function pwg_db_fetch_assoc(&$rows) {
-            $r = array_shift($rows);
-            return $r === null ? false : $r;
-          }
-          final class SizingParams {
-            public function __construct(public array $ideal_size, public float $max_crop = 0.0, public ?array $min_size = null) {}
-            public static function classic($w, $h) { return new self([$w, $h]); }
-          }
-          final class DerivativeParams {
-            public string $type = 'medium';
-            public int $last_mod_time = 1700000000;
-            public bool $use_watermark = false;
-            public float $sharpen = 0.0;
-            public function __construct(public SizingParams $sizing) {}
-            public function max_width() { return $this->sizing->ideal_size[0]; }
-            public function max_height() { return $this->sizing->ideal_size[1]; }
-          }
-          final class ImageStdParams {
-            public static array $custom = [];
-            public static int $quality = 95;
-            public static function get_defined_type_map() {
-              $p = new DerivativeParams(SizingParams::classic(792, 594));
-              return ['medium' => $p];
-            }
-          }
-          final class SrcImage {
-            public function __construct($i) {}
-            public function is_original() { return true; }
-          }
-          final class DerivativeImage {
-            public static function get_one($t, $s) { return new self(); }
-            public function same_as_source() { return true; }
-          }
-          EOF
-          echo '<?php' | sudo tee /var/www/piwigo/include/functions_picture.inc.php >/dev/null
+
+          // Activate piwigo_privacy plugin
+          $db->query("REPLACE INTO piwigo_plugins (id, state, version) VALUES ('piwigo_privacy', 'active', '2.0.0')");
+
+          // Create private album (cat 1) & public album (cat 2)
+          $db->query("INSERT INTO piwigo_categories (id, name, status, visible, uppercats, global_rank) VALUES
+              (1, 'Private Vault', 'private', 'true', '1', '1'),
+              (2, 'Public Showcase', 'public', 'true', '2', '2')");
+
+          // Create normal user id=3 (level=4, enabled_high=false) with access to private album 1
+          $memberHash = password_hash('MemberPass123!', PASSWORD_BCRYPT);
+          $stmtU = $db->prepare("INSERT INTO piwigo_users (id, username, password, mail_address) VALUES (3, 'member', ?, 'member@example.com')");
+          $stmtU->bind_param('s', $memberHash);
+          $stmtU->execute();
+          $db->query("INSERT INTO piwigo_user_infos (user_id, status, language, enabled_high, level, registration_date)
+              VALUES (3, 'normal', 'en_UK', 'false', 4, NOW())");
+          $db->query("INSERT INTO piwigo_user_access (user_id, cat_id) VALUES (3, 1)");
+
+          // Provision Piwigo 16 API keys for admin (id=1) and member (id=3)
+          $adminSecretHash = password_hash('0123456789abcdef0123456789abcdef01234567', PASSWORD_BCRYPT);
+          $memberSecretHash = password_hash('fedcba9876543210fedcba9876543210fedcba98', PASSWORD_BCRYPT);
+          $stmtK = $db->prepare("INSERT INTO piwigo_user_auth_keys
+              (auth_key, apikey_secret, user_id, created_on, duration, expired_on, apikey_name, key_type)
+              VALUES (?, ?, ?, NOW(), 86400, DATE_ADD(NOW(), INTERVAL 1 DAY), 'ci', 'api_key')");
+          $adminKeyId = 'pkid-20261201-adminkey123456789012';
+          $uid1 = 1;
+          $stmtK->bind_param('ssi', $adminKeyId, $adminSecretHash, $uid1);
+          $stmtK->execute();
+
+          $memberKeyId = 'pkid-20261201-membrkey123456789012';
+          $uid3 = 3;
+          $stmtK->bind_param('ssi', $memberKeyId, $memberSecretHash, $uid3);
+          $stmtK->execute();
+
+          // Create real media files on disk
+          $im8 = imagecreatetruecolor(500, 400);
+          imagejpeg($im8, '/var/www/piwigo/upload/2026/priv_lvl8.jpg', 85);
+
+          // Small 300x200 JPEG carrying an APP1 EXIF IFD0 Make="SecretCamGPS" tag (SEC-009)
+          $imSmall = imagecreatetruecolor(300, 200);
+          $tmpJpg = '/var/www/piwigo/_data/tmp/raw_small.jpg';
+          imagejpeg($imSmall, $tmpJpg, 85);
+          $rawBytes = file_get_contents($tmpJpg);
+          unlink($tmpJpg);
+          $makeVal = "SecretCamGPS\x00";
+          $tiff = "II\x2a\x00\x08\x00\x00\x00\x01\x00"
+              . "\x0f\x01\x02\x00" . pack('V', strlen($makeVal)) . "\x1a\x00\x00\x00"
+              . "\x00\x00\x00\x00" . $makeVal;
+          $exifBlock = "Exif\x00\x00" . $tiff;
+          $app1 = "\xFF\xE1" . pack('n', strlen($exifBlock) + 2) . $exifBlock;
+          file_put_contents('/var/www/piwigo/upload/2026/priv_small_exif.jpg', "\xFF\xD8" . $app1 . substr($rawBytes, 2));
+
+          // Real 800x600 WebP source for PWG-002 GD WebP derivative test
+          $imWebp = imagecreatetruecolor(800, 600);
+          imagewebp($imWebp, '/var/www/piwigo/upload/2026/photo.webp', 85);
+
+          // Active SVG & MP4 & symlink escape
+          file_put_contents('/var/www/piwigo/upload/2026/vector.svg', '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+          file_put_contents('/var/www/piwigo/upload/2026/clip.mp4', '0123456789ABCDEFGHIJ');
+          symlink('/etc/hostname', '/var/www/piwigo/upload/2026/escape.jpg');
+
+          $db->query("INSERT INTO piwigo_images (id, file, path, width, height, level, date_available, added_by) VALUES
+              (1, 'priv_lvl8.jpg', './upload/2026/priv_lvl8.jpg', 500, 400, 8, NOW(), 1),
+              (2, 'priv_small_exif.jpg', './upload/2026/priv_small_exif.jpg', 300, 200, 0, NOW(), 1),
+              (3, 'photo.webp', './upload/2026/photo.webp', 800, 600, 0, NOW(), 1),
+              (4, 'vector.svg', './upload/2026/vector.svg', 100, 100, 0, NOW(), 1),
+              (5, 'clip.mp4', './upload/2026/clip.mp4', 1920, 1080, 0, NOW(), 1),
+              (6, 'escape.jpg', './upload/2026/escape.jpg', 100, 100, 0, NOW(), 1)");
+
+          $db->query("INSERT INTO piwigo_image_category (image_id, category_id) VALUES
+              (1, 1), (2, 1), (3, 1), (4, 2), (5, 1), (6, 2)");
+          PHP
 
           FPM_SOCK=$(ls /run/php/php*-fpm.sock | head -n1)
-          # Also add a static image regex rule inside server{} to prove ^~ blocks regex bypasses (SEC-04).
+          # Inject a static regex rule inside server{} to prove ^~ blocks regex bypasses (SEC-04).
           sudo sed \
             -e 's|listen 80;|listen 127.0.0.1:8088;|' \
             -e '/listen \[::\]:80;/d' \
             -e "s|unix:/run/php-fpm/www.sock|unix:${FPM_SOCK}|" \
-            -e 's@# Standard Piwigo PHP execution@location ~* \\.(jpg|png|mp4)$ { return 200 "LEAKED"; }\n\t# Standard Piwigo PHP execution@' \
-            piwigo-nginx-site | sudo tee /etc/nginx/sites-enabled/piwigo-test >/dev/null
+            -e 's@# Standard Piwigo PHP execution@location ~* \\.(jpg|png|webp|mp4)$ { return 200 "LEAKED"; }\n\t# Standard Piwigo PHP execution@' \
+            piwigo-nginx-site | sudo tee /etc/nginx/sites-enabled/piwigo-e2e >/dev/null
           sudo rm -f /etc/nginx/sites-enabled/default
           sudo nginx -t
           sudo systemctl restart nginx
 
-      - name: Assert security perimeter, X-Accel-Redirect, and i.php routing via HTTP
+      - name: Assert security perimeter, SEC-001..020 regressions, WebP GD, EXIF stripping & Range over HTTP
         run: |
           set -euxo pipefail
-          trap 'echo "--- NGINX ERROR LOG ---"; sudo tail -n 50 /var/log/nginx/piwigo.error.log || true' ERR
+          trap 'echo "--- NGINX ERROR LOG ---"; sudo tail -n 60 /var/log/nginx/piwigo.error.log || true' ERR
+
+          ADMIN_API="pkid-20261201-adminkey123456789012:0123456789abcdef0123456789abcdef01234567"
+          MEMBER_API="pkid-20261201-membrkey123456789012:fedcba9876543210fedcba9876543210fedcba98"
+
+          # 1. Perimeter & SEC-002 PATH_INFO / SEC-018 artifact lockdown
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8088/local/config/database.inc.php)" = "403"
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8088/_data/logs/test.txt)" = "403"
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8088/plugins/piwigo_privacy/piwigo-nginx-site)" = "403"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8088/admin/include/functions.php/info)" = "403"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8088/plugins/piwigo_privacy/admin.php/info)" = "403"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8088/include/common.inc.php/info)" = "403"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8088/plugins/piwigo_privacy/tests/ConfigTest.phpt)" = "403"
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8088/.well-known/acme-challenge/token123)" = "200"
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8088/_data/combined/app.css)" = "200"
-          # Ensure /_pwg_priv internal alias cannot be requested externally.
-          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8088/_pwg_priv/upload/2026/secret.jpg)" = "404"
-          # Direct get.php hit returns 400 cleanly.
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8088/_pwg_priv/upload/2026/priv_lvl8.jpg)" = "404"
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8088/plugins/piwigo_privacy/get.php)" = "400"
-          # Guest access to /upload/secret.jpg and /i.php?/upload/... returns 401 (NOT bypassed by regex!).
-          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8088/upload/2026/secret.jpg)" = "401"
-          test "$(curl -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:8088/i.php?/upload/2026/secret-me.jpg')" = "401"
-          # Authenticated X-PIWIGO-API serves actual bytes via X-Accel-Redirect with ALL security & Vary headers!
-          HEADERS=$(mktemp)
-          BODY=$(curl -s -D "$HEADERS" -H "X-PIWIGO-API: pkid-20261116-abcdef12345678901234:citoken" http://127.0.0.1:8088/upload/2026/secret.jpg)
-          cat "$HEADERS"
-          grep -qi '^HTTP/.* 200' "$HEADERS"
-          grep -qi '^Content-Type: image/jpeg' "$HEADERS"
-          grep -qi '^Cache-Control: private' "$HEADERS"
-          grep -qi '^Vary: Cookie, X-PIWIGO-API' "$HEADERS"
-          grep -qi '^X-Content-Type-Options: nosniff' "$HEADERS"
-          grep -qi '^Cross-Origin-Resource-Policy: same-origin' "$HEADERS"
-          grep -qi '^Referrer-Policy: same-origin' "$HEADERS"
-          test "$BODY" = "SECRET_JPEG_BYTES"
-          # ISM-2.1: SVG served via X-Accel-Redirect MUST keep Content-Security-Policy: sandbox!
-          SVG_HEADERS=$(mktemp)
-          curl -s -D "$SVG_HEADERS" -o /dev/null -H "X-PIWIGO-API: pkid-20261116-abcdef12345678901234:citoken" http://127.0.0.1:8088/upload/2026/evil.svg
-          grep -qi '^Content-Security-Policy:.*sandbox' "$SVG_HEADERS"
-          grep -qi '^X-Content-Type-Options: nosniff' "$SVG_HEADERS"
-          # ISM-1.1: Non-admin X-PIWIGO-API user accesses level-4 photo (200) and is denied 403 on level-8 photo.
-          test "$(curl -s -o /dev/null -w '%{http_code}' -H 'X-PIWIGO-API: pkid-20261116-useruser123456789012:citokenuser' http://127.0.0.1:8088/upload/2026/lvl4.jpg)" = "200"
-          test "$(curl -s -o /dev/null -w '%{http_code}' -H 'X-PIWIGO-API: pkid-20261116-useruser123456789012:citokenuser' http://127.0.0.1:8088/upload/2026/secret.jpg)" = "403"
-          # ISM-2.2: Missing disk file returns 404 with no-store (never max-age=300).
-          MISS_HEADERS=$(mktemp)
-          curl -s -D "$MISS_HEADERS" -o /dev/null http://127.0.0.1:8088/upload/2026/missing.jpg
-          grep -qi '^HTTP/.* 404' "$MISS_HEADERS"
-          grep -qi '^Cache-Control: private, no-store' "$MISS_HEADERS"
+
+          # 2. SEC-004: Symlink escape inside upload/ blocked (403)
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8088/upload/2026/escape.jpg)" = "403"
+
+          # 3. SEC-001: Cold piwigo_user_cache + ?method= + admin Referer MUST still return 401 on private album!
+          sudo mariadb piwigo -e "TRUNCATE TABLE piwigo_user_cache;"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Referer: http://127.0.0.1:8088/admin.php?page=photos' 'http://127.0.0.1:8088/upload/2026/priv_small_exif.jpg?method=pwg.categories.getList')" = "401"
+          test "$(curl -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:8088/i.php?/upload/2026/priv_small_exif-me.jpg')" = "401"
+          # Case-insensitive fallback gatekeeper (/Upload/...) MUST also block guests (SEC-018)
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8088/Upload/2026/priv_small_exif.jpg)" != "200"
+
+          # 4. SEC-006: ?act=logout on image URL MUST NOT log out a cookie-authenticated user!
+          COOKIE_JAR=$(mktemp)
+          LOGIN_JSON=$(curl -s -c "$COOKIE_JAR" -X POST \
+            -d "method=pwg.session.login&username=member&password=MemberPass123!" \
+            "http://127.0.0.1:8088/ws.php?format=json")
+          echo "$LOGIN_JSON" | grep -q '"stat":"ok"'
+          test "$(curl -s -b "$COOKIE_JAR" -o /dev/null -w '%{http_code}' 'http://127.0.0.1:8088/upload/2026/priv_small_exif.jpg?act=logout')" = "200"
+          # Session must STILL be logged in and authorized for private album!
+          test "$(curl -s -b "$COOKIE_JAR" -o /dev/null -w '%{http_code}' 'http://127.0.0.1:8088/upload/2026/priv_small_exif.jpg')" = "200"
+
+          # 5. X-PIWIGO-API auth, privacy level enforcement (level 4 vs level 8), and forwarded X-Accel-Redirect headers
+          LVL8_HDR=$(mktemp)
+          curl -s -D "$LVL8_HDR" -o /dev/null -H "X-PIWIGO-API: $ADMIN_API" http://127.0.0.1:8088/upload/2026/priv_lvl8.jpg
+          grep -qi '^HTTP/.* 200' "$LVL8_HDR"
+          grep -qi '^Content-Type: image/jpeg' "$LVL8_HDR"
+          grep -qi '^Cache-Control: private' "$LVL8_HDR"
+          grep -qi '^Vary: Cookie, X-PIWIGO-API' "$LVL8_HDR"
+          grep -qi '^X-Content-Type-Options: nosniff' "$LVL8_HDR"
+          grep -qi '^Cross-Origin-Resource-Policy: same-origin' "$LVL8_HDR"
+          grep -qi '^Referrer-Policy: same-origin' "$LVL8_HDR"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H "X-PIWIGO-API: $MEMBER_API" http://127.0.0.1:8088/upload/2026/priv_lvl8.jpg)" = "403"
+
+          # 6. SEC-009: Small original served to non-HD member has APP1 EXIF ("SecretCamGPS") transparently stripped!
+          grep -qa 'SecretCamGPS' /var/www/piwigo/upload/2026/priv_small_exif.jpg
+          STRIPPED_OUT=$(mktemp)
+          test "$(curl -s -H "X-PIWIGO-API: $MEMBER_API" -o "$STRIPPED_OUT" -w '%{http_code}' http://127.0.0.1:8088/upload/2026/priv_small_exif.jpg)" = "200"
+          if grep -qa 'SecretCamGPS' "$STRIPPED_OUT"; then
+            echo "FAIL: EXIF metadata leaked in small original response!"
+            exit 1
+          fi
+          php -r '$i = getimagesize($argv[1]); if (!$i || $i[0] !== 300 || $i[1] !== 200) exit(1);' "$STRIPPED_OUT"
+
+          # 7. PWG-002: Piwigo 16.5.0 GD WebP derivative generation succeeds (200 + RIFF....WEBP magic bytes)
+          WEBP_OUT=$(mktemp)
+          test "$(curl -s -H "X-PIWIGO-API: $MEMBER_API" -o "$WEBP_OUT" -w '%{http_code}' 'http://127.0.0.1:8088/i.php?/upload/2026/photo-me.webp')" = "200"
+          php -r '$b = file_get_contents($argv[1]); if (substr($b, 0, 4) !== "RIFF" || substr($b, 8, 4) !== "WEBP") exit(1);' "$WEBP_OUT"
+
+          # 8. SEC-010 & SEC-020: SVG served via get.php AND action.php enforces attachment + CSP sandbox + private cache
+          for SVG_URL in "http://127.0.0.1:8088/upload/2026/vector.svg" "http://127.0.0.1:8088/action.php?id=4&part=e"; do
+            SVG_HDR=$(mktemp)
+            curl -s -D "$SVG_HDR" -o /dev/null "$SVG_URL"
+            cat "$SVG_HDR"
+            grep -qi '^HTTP/.* 200' "$SVG_HDR"
+            grep -qi '^Content-Disposition: attachment' "$SVG_HDR"
+            grep -qi '^Content-Security-Policy:.*sandbox' "$SVG_HDR"
+            grep -qi '^Cache-Control: private' "$SVG_HDR"
+            grep -qi '^X-Content-Type-Options: nosniff' "$SVG_HDR"
+          done
+
+          # 9. RFC 9110 206 Partial Content Byte-Range delivery on MP4
+          RANGE_HDR=$(mktemp)
+          RANGE_BODY=$(curl -s -D "$RANGE_HDR" -H "X-PIWIGO-API: $MEMBER_API" -H "Range: bytes=10-14" http://127.0.0.1:8088/upload/2026/clip.mp4)
+          grep -qi '^HTTP/.* 206' "$RANGE_HDR"
+          grep -qi '^Content-Range: bytes 10-14/20' "$RANGE_HDR"
+          test "$RANGE_BODY" = "ABCDE"

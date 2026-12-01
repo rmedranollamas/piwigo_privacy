@@ -184,3 +184,98 @@ Assert::exception(
     null,
     400
 );
+
+// HTTP/1.1 absolute-form target + #fragment + &amp; query separator + Base64 filename in /i.php?... (BUG-013)
+$rAbs = RequestParser::parse([
+    'REQUEST_URI' => 'https://gallery.example.com/i.php?/upload/2026/dGVzdA==-me.jpg&amp;b=77#view',
+], $utf8Cfg);
+Assert::true($rAbs->isDerivativeRequest);
+Assert::same('./_data/i/upload/2026/dGVzdA==-me.jpg', $rAbs->normalizedPath);
+Assert::same('77', $rAbs->cacheBusterValue);
+
+// BUG-011: Percent-encoded base path (/%7Ealice/piwigo/...) matches /~alice/piwigo/
+$tildeCfg = Config::fromPiwigoConf([
+    'piwigo_privacy_mode' => 'nginx',
+    'piwigo_privacy_base_path' => '/~alice/piwigo/',
+]);
+$rTilde = RequestParser::parse(['REQUEST_URI' => '/%7Ealice/piwigo/upload/2026/photo.jpg'], $tildeCfg);
+Assert::same('./upload/2026/photo.jpg', $rTilde->normalizedPath);
+
+foreach ([
+    ['REQUEST_URI' => ''],                                                   // Empty URI
+    ['REQUEST_URI' => '/other/upload/2026/photo.jpg'],                       // Outside basePath
+    ['REQUEST_URI' => '/~alice/piwigo/upload/2026/.hidden.jpg'],             // SEC-021: hidden dotfile
+    ['REQUEST_URI' => "/~alice/piwigo/upload/2026/bad\u{202E}name.jpg"],     // SEC-021: Bidi override
+    ['REQUEST_URI' => '/~alice/piwigo/plugins/piwigo_privacy/get.php?img_id=999999999999&file=upload/a.jpg'], // BUG-015: overflow
+    ['REQUEST_URI' => '/~alice/piwigo/_data/logs/debug.log'],                // ISM-013: direct _data blocked
+    ['REQUEST_URI' => '/~alice/piwigo/_data/i/secret/photo-me.jpg'],         // Disallowed derivative inner root
+    ['REQUEST_URI' => '/~alice/piwigo/_data/i/onlyfile.jpg'],                // Invalid derivative target (no slash)
+    ['REQUEST_URI' => '/~alice/piwigo/i.php?'],                              // Empty derivative query
+    ['REQUEST_URI' => '/~alice/piwigo/i.php?foo=bar'],                       // '=' before '/' in derivative token
+] as $badServer) {
+    Assert::exception(
+        static fn () => RequestParser::parse($badServer, $tildeCfg),
+        HttpException::class,
+        null,
+        400
+    );
+}
+
+// Legacy /<id>/upload/... and /<id>/_data/i/... routes + clean /i?/upload/... URL
+$rLegOrig = RequestParser::parse(['REQUEST_URI' => '/~alice/piwigo/42/upload/2026/photo.jpg'], $tildeCfg);
+Assert::same(42, $rLegOrig->imgId);
+Assert::same('./upload/2026/photo.jpg', $rLegOrig->normalizedPath);
+
+$rLegDeriv = RequestParser::parse(['REQUEST_URI' => '/~alice/piwigo/42/_data/i/upload/2026/photo-me.jpg'], $tildeCfg);
+Assert::same(42, $rLegDeriv->imgId);
+Assert::true($rLegDeriv->isDerivativeRequest);
+
+$rCleanI = RequestParser::parse(['REQUEST_URI' => '/~alice/piwigo/i?/upload/2026/photo-me.jpg&&b=invalid!val'], $tildeCfg);
+Assert::true($rCleanI->isDerivativeRequest);
+Assert::same('1', $rCleanI->cacheBusterValue);
+
+// Inner query inside file=i.php?... + upload_dir inside _data/ + remaining sanitizeRelativePath rejections
+$rInnerI = RequestParser::parse([
+    'REQUEST_URI' => '/plugins/piwigo_privacy/get.php?img_id=42&file=i.php%3F%2Fupload%2F2026%2Fphoto-me.jpg%26b%3D55',
+], $phpCfg);
+Assert::same('55', $rInnerI->cacheBusterValue);
+
+$dataUploadCfg = Config::fromPiwigoConf([
+    'piwigo_privacy_mode' => 'nginx',
+    'upload_dir' => './_data/custom_upload',
+]);
+$rDataUp = RequestParser::parse(['REQUEST_URI' => '/_data/custom_upload/2026/photo.jpg'], $dataUploadCfg);
+Assert::same('./_data/custom_upload/2026/photo.jpg', $rDataUp->normalizedPath);
+
+$rDotSeg = RequestParser::parse(['REQUEST_URI' => '/~alice/piwigo/upload/./2026/./photo.jpg'], $tildeCfg);
+Assert::same('./upload/2026/photo.jpg', $rDotSeg->normalizedPath);
+
+$nullUploadCfg = Config::fromPiwigoConf(['piwigo_privacy_mode' => 'nginx', 'upload_dir' => '']);
+
+foreach ([
+    [],                                                                       // Missing REQUEST_URI key
+    ['REQUEST_URI' => '/~alice'],                                             // Shorter than basePath segments
+    ['REQUEST_URI' => '/~alice/piwigo/i.php?foo=bar/baz.jpg'],               // '=' before '/'
+    ['REQUEST_URI' => "/~alice/piwigo/upload/2026/\xFF\xFE.jpg"],            // Invalid UTF-8
+    ['REQUEST_URI' => '/~alice/piwigo/upload/2026/'],                        // Directory-only
+    ['REQUEST_URI' => '/~alice/piwigo/single.jpg'],                          // < 2 segments
+    ['REQUEST_URI' => '/~alice/piwigo/99/not_a_media_root/photo.jpg'],       // looksLikeMediaRoute false -> rejected root
+    ['REQUEST_URI' => '/~alice/piwigo/upload/' . str_repeat('a', 255) . '.jpg'], // > 255 chars
+] as $moreBad) {
+    Assert::exception(
+        static fn () => RequestParser::parse($moreBad, $tildeCfg),
+        HttpException::class,
+        null,
+        400
+    );
+}
+Assert::exception(
+    static fn () => RequestParser::parse(['REQUEST_URI' => '/_data/logs/a.txt'], $nullUploadCfg),
+    HttpException::class,
+    null,
+    400
+);
+
+
+
+

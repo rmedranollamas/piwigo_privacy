@@ -1,15 +1,89 @@
 <?php
 declare(strict_types=1);
 
+if (PHP_SAPI !== 'cli') {
+    http_response_code(403);
+    header('Cache-Control: private, no-store');
+    exit;
+}
+
 require_once __DIR__ . '/../vendor/autoload.php';
 
+use PiwigoPrivacy\MediaResponder;
 use Tester\Environment;
 
 Environment::setup();
 
 /**
+ * Creates an isolated temporary directory and schedules recursive cleanup on shutdown.
+ */
+function create_test_temp_dir(string $prefix = 'pwg_priv_'): string
+{
+    $dir = sys_get_temp_dir() . '/' . $prefix . bin2hex(random_bytes(5));
+    mkdir($dir, 0755, true);
+    register_shutdown_function(static function () use ($dir): void {
+        if (!is_dir($dir)) {
+            return;
+        }
+        $it = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($dir, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::CHILD_FIRST
+        );
+        foreach ($it as $entry) {
+            if ($entry->isLink() || !$entry->isDir()) {
+                @unlink($entry->getPathname());
+            } else {
+                @rmdir($entry->getPathname());
+            }
+        }
+        @rmdir($dir);
+    });
+    return $dir;
+}
+
+if (!class_exists('FakeResponse', false)) {
+    final class FakeResponse
+    {
+        public ?int $status = null;
+        /** @var string[] */
+        public array $headers = [];
+        public string $body = '';
+
+        public function createResponder(): MediaResponder
+        {
+            return new MediaResponder(
+                statusEmitter: function (int $c): void { $this->status = $c; },
+                headerEmitter: function (string $h): void { $this->headers[] = $h; },
+                bodyEmitter: function (string $b): void { $this->body .= $b; },
+            );
+        }
+
+        public function hasHeaderPrefix(string $prefix): bool
+        {
+            foreach ($this->headers as $h) {
+                if (stripos($h, $prefix) === 0) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public function getHeader(string $name): ?string
+        {
+            $needle = strtolower($name) . ':';
+            foreach ($this->headers as $h) {
+                if (str_starts_with(strtolower($h), $needle)) {
+                    return trim(substr($h, strlen($needle)));
+                }
+            }
+            return null;
+        }
+    }
+}
+
+/**
  * Loads minimal Piwigo core derivative classes (SizingParams, DerivativeParams,
- * ImageStdParams, WatermarkParams) from lightweight test mirrors compatible with Piwigo 16.
+ * ImageStdParams, WatermarkParams) from lightweight test mirrors compatible with Piwigo 16.5.0.
  */
 function init_piwigo_derivative_models(): void
 {
@@ -243,5 +317,59 @@ function init_piwigo_derivative_models(): void
             }
         }
         ImageStdParams::resetDefaults();
+    }
+
+    if (!class_exists('SrcImage', false)) {
+        final class SrcImage
+        {
+            public int|string|null $id = null;
+            public string $rel_path = '';
+            public int $rotation = 0;
+            private int $orig;
+            private int $w;
+            private int $h;
+
+            /** @param array<string, mixed> $infos */
+            public function __construct(array $infos)
+            {
+                global $conf;
+                $this->id = isset($infos['id']) && (is_int($infos['id']) || is_string($infos['id'])) ? $infos['id'] : null;
+                $picExts = (is_array($conf ?? null) && isset($conf['picture_ext']) && is_array($conf['picture_ext']))
+                    ? $conf['picture_ext']
+                    : ['jpg', 'jpeg', 'png', 'gif', 'webp'];
+                $path = isset($infos['path']) && is_scalar($infos['path']) ? (string) $infos['path'] : '';
+                $ext = strtolower(pathinfo($path, PATHINFO_EXTENSION));
+                if (in_array($ext, $picExts, true)) {
+                    $this->orig = 1;
+                    $this->rel_path = $path;
+                } else {
+                    $this->orig = 0;
+                    $repExt = isset($infos['representative_ext']) && is_scalar($infos['representative_ext'])
+                        ? (string) $infos['representative_ext']
+                        : 'jpg';
+                    $this->rel_path = original_to_representative($path, $repExt);
+                }
+                $this->w = isset($infos['width']) && is_numeric($infos['width']) ? (int) $infos['width'] : 4000;
+                $this->h = isset($infos['height']) && is_numeric($infos['height']) ? (int) $infos['height'] : 3000;
+            }
+
+            public function is_original(): int { return $this->orig; }
+            public function get_path(): string { return './' . ltrim($this->rel_path, './'); }
+            /** @return array{0: int, 1: int} */
+            public function get_size(): array { return [$this->w, $this->h]; }
+        }
+
+        final class DerivativeImage
+        {
+            public bool $isSame;
+            public function __construct(public string $type, public SrcImage $src)
+            {
+                $p = ImageStdParams::get_by_type($type);
+                $s = $src->get_size();
+                $this->isSame = ($s[0] <= $p->max_width() && $s[1] <= $p->max_height());
+            }
+            public static function get_one(string $type, SrcImage $src): self { return new self($type, $src); }
+            public function same_as_source(): bool { return $this->isSame; }
+        }
     }
 }

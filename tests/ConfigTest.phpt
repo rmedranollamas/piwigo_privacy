@@ -75,3 +75,92 @@ Assert::contains('cr2', $cfgStrings->formatExt);
 
 $cfgParentUpload = Config::fromPiwigoConf(['upload_dir' => '../photos']);
 Assert::contains('photos', $cfgParentUpload->getAllowedMediaRoots(false));
+Assert::contains('themes', $cfgParentUpload->getAllowedMediaRoots(true));
+Assert::contains('photos/', $cfgParentUpload->getDirectMediaPrefixes());
+
+$realBases = $cfgParentUpload->getAllowedRealBaseDirs('/var/www/piwigo', true, true);
+Assert::contains('/var/www/piwigo/../photos', $realBases);
+Assert::contains('/var/www/piwigo/_data/i', $realBases);
+Assert::contains('/var/www/piwigo/themes', $realBases);
+Assert::contains('/var/www/piwigo/plugins', $realBases);
+
+// SEC-012: sanitizePrivateCacheControl strips public and s-maxage, preserves no-store, and prepends private
+$cfgPublicStrip = Config::fromPiwigoConf(['piwigo_privacy_cache_control' => 'public, max-age=600, s-maxage=3600']);
+Assert::same('private, max-age=600', $cfgPublicStrip->cacheControl);
+
+$cfgOnlyPublic = Config::fromPiwigoConf(['piwigo_privacy_cache_control' => 'public, s-maxage=120']);
+Assert::same(Config::DEFAULT_CACHE_CONTROL, $cfgOnlyPublic->cacheControl);
+
+$cfgNoStore = Config::fromPiwigoConf(['piwigo_privacy_cache_control' => 'no-store, no-cache']);
+Assert::same('no-store, no-cache', $cfgNoStore->cacheControl);
+
+// DEP-001: X-Sendfile and X-LiteSpeed-Location are rejected and fall back to MODE_PHP
+$cfgSendfile = Config::fromPiwigoConf(['piwigo_privacy_redirect_header' => 'X-Sendfile']);
+Assert::same(Config::MODE_PHP, $cfgSendfile->mode);
+Assert::null($cfgSendfile->redirectHeader);
+
+// Custom sync_chars_regex validation, basePath, externalUploadPrefix, maxSourcePixels, upload_dir='', mime_types_for_ext
+if (!function_exists('safe_unserialize')) {
+    function safe_unserialize(string $s): mixed { return @unserialize($s); }
+}
+$cfgEdge = Config::fromPiwigoConf([
+    'sync_chars_regex' => '[invalid-regex',
+    'piwigo_privacy_base_path' => 'gallery',
+    'piwigo_privacy_external_upload_prefix' => '_ext_up',
+    'piwigo_privacy_max_source_pixels' => -5,
+    'upload_dir' => '',
+    'picture_ext' => serialize(['JPG', 'WebP', ['nested_ignored']]),
+    'mime_types_for_ext' => [
+        'VTT' => ['text/vtt'],
+        'CUSTOM' => 'application/x-custom',
+    ],
+]);
+Assert::same('/^[a-zA-Z0-9-_.]+$/', $cfgEdge->syncCharsRegex);
+Assert::same('/gallery/', $cfgEdge->basePath);
+Assert::same('/_ext_up/', $cfgEdge->externalUploadPrefix);
+Assert::same(Config::DEFAULT_MAX_SOURCE_PIXELS, $cfgEdge->maxSourcePixels);
+Assert::null($cfgEdge->uploadDir);
+Assert::same(['jpg', 'webp'], $cfgEdge->pictureExt);
+Assert::same('text/vtt', $cfgEdge->mimeTypesByExt['vtt']);
+Assert::same('application/x-custom', $cfgEdge->mimeTypesByExt['custom']);
+
+// DUP-019: Config::toBool handles null, int/float, unrecognized strings, and non-scalars deterministically
+Assert::true(Config::toBool(null, true));
+Assert::false(Config::toBool(0));
+Assert::true(Config::toBool(1));
+Assert::true(Config::toBool('unknown_token', true));
+Assert::false(Config::toBool(['arr'], false));
+
+// DUP-002 / ISM-009: resolvePluginDirName resolves symlinked plugin directories via $loadedPlugins
+$symRoot = create_test_temp_dir('pwg_cfg_sym_');
+$realPlugin = $symRoot . '/real_checkout_dir';
+$pluginsDir = $symRoot . '/piwigo/plugins';
+mkdir($realPlugin, 0755, true);
+mkdir($pluginsDir, 0755, true);
+@symlink($realPlugin, $pluginsDir . '/piwigo_privacy_mounted');
+if (is_link($pluginsDir . '/piwigo_privacy_mounted')) {
+    Assert::same(
+        'piwigo_privacy_mounted',
+        Config::resolvePluginDirName($realPlugin, [], ['piwigo_privacy_mounted' => ['id' => 'piwigo_privacy_mounted']], $pluginsDir)
+    );
+}
+Assert::same(
+    'custom_mount',
+    Config::resolvePluginDirName($realPlugin, ['SCRIPT_NAME' => '/plugins/custom_mount/get.php'])
+);
+
+// Custom data_location in getAllowedMediaRoots + PWG_DERIVATIVE_DIR constant handling
+$cfgCustomData = Config::fromPiwigoConf(['data_location' => 'custom_data/']);
+Assert::contains('custom_data', $cfgCustomData->getAllowedMediaRoots(false));
+
+define('PWG_DERIVATIVE_DIR', './_custom_derivs/');
+$cfgDerivConst = Config::fromPiwigoConf([]);
+Assert::same('_custom_derivs/', $cfgDerivConst->derivativeDir);
+Assert::contains('_custom_derivs', $cfgDerivConst->getAllowedMediaRoots(false));
+
+// Shared autoload.php ignores non-PiwigoPrivacy and traversal class names safely
+require_once __DIR__ . '/../include/autoload.php';
+Assert::false(class_exists('UnrelatedVendor\\MissingClass'));
+Assert::false(class_exists('PiwigoPrivacy\\..\\EvilClass'));
+
+

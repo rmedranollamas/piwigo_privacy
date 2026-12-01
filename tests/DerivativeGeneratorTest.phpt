@@ -45,6 +45,7 @@ class pwg_image
         self::$instances++;
         self::$ops[] = ['open', $srcPath];
     }
+    public static function get_library(?string $library = null, ?string $ext = null): string|false { return 'mock'; }
     public static function get_rotation_angle(string $path): int { return self::$stubRotationAngle; }
     public static function get_rotation_code_from_angle(int $angle): int { return match ($angle) { 90 => 3, 180 => 2, 270 => 1, default => 0 }; }
     public static function get_rotation_angle_from_code(int|string $code): int { return match ((int) $code) { 1 => 270, 2 => 180, 3 => 90, default => 0 }; }
@@ -272,3 +273,300 @@ DerivativeGenerator::ensureGenerated(
 );
 $openCuOps = array_values(array_filter(pwg_image::$ops, static fn (array $o): bool => $o[0] === 'open'));
 Assert::contains('test-me/shot-me.jpg', $openCuOps[0][1]);
+
+// 7. DerivativeResult explicit outcome inference on legacy calls
+$resCached = new \PiwigoPrivacy\DerivativeResult('./_data/i/a.jpg', generatedNow: false);
+Assert::same(\PiwigoPrivacy\DerivativeResult::OUTCOME_CACHED, $resCached->outcome);
+$resGen = new \PiwigoPrivacy\DerivativeResult('./_data/i/a.jpg', generatedNow: true);
+Assert::same(\PiwigoPrivacy\DerivativeResult::OUTCOME_GENERATED, $resGen->outcome);
+$resFb = new \PiwigoPrivacy\DerivativeResult('./upload/a.jpg', generatedNow: false, unchangedFallback: true);
+Assert::same(\PiwigoPrivacy\DerivativeResult::OUTCOME_SOURCE_FALLBACK, $resFb->outcome);
+
+// 8. Custom derivative token formats (e exact square, 3-token crop) and BUG-023 / SEC-007 rejections
+$cuExact = new DerivativeParams(SizingParams::square(180));
+$cuExactTokens = [];
+$cuExact->add_url_tokens($cuExactTokens);
+ImageStdParams::$custom[implode('_', $cuExactTokens)] = time();
+$parsedExact = DerivativeGenerator::parseRequestPath('./_data/i/upload/2026/01/img-cu_e180.jpg', $cfg);
+Assert::same(1.0, $parsedExact->params->sizing->max_crop);
+
+$cuCrop = new DerivativeParams(new SizingParams([600, 400], char_to_fraction('m'), [300, 200]));
+$cuCropTokens = [];
+$cuCrop->add_url_tokens($cuCropTokens);
+$cropKey = implode('_', $cuCropTokens);
+ImageStdParams::$custom[$cropKey] = time();
+$parsedCrop = DerivativeGenerator::parseRequestPath('./_data/i/upload/2026/01/img-cu_' . $cropKey . '.jpg', $cfg);
+Assert::same([600, 400], $parsedCrop->params->sizing->ideal_size);
+
+foreach ([
+    './_data/i/upload/2026/01/img-me_extra.jpg',          // BUG-023: trailing token on standard type
+    './_data/i/upload/2026/01/img-cu_s320x240_extra.jpg', // BUG-023: trailing token on custom type
+    './_data/i/upload/2026/01/img-cu_600x400.jpg',        // Incomplete custom crop tokens
+    './_data/i/upload/2026/01/img-cu_600x400_Z_300x200.jpg', // Invalid crop fraction token
+    './_data/i/upload/2026/01/img-cu_300x200_m_400x400.jpg', // min_size > ideal_size
+    './_data/i/upload/2026/01/img-cu_s0x200.jpg',         // Zero dimension
+    './_data/i/upload/2026/01/no_dash.jpg',               // Missing derivative suffix
+] as $badDerivPath) {
+    // Pre-register custom key if applicable so parser reaches parseCustomParams validation
+    if (str_contains($badDerivPath, '-cu_')) {
+        $k = substr(basename($badDerivPath, '.jpg'), strpos(basename($badDerivPath, '.jpg'), '-cu_') + 4);
+        ImageStdParams::$custom[$k] = time();
+    }
+    Assert::exception(
+        static fn () => DerivativeGenerator::parseRequestPath($badDerivPath, $cfg),
+        HttpException::class,
+        null,
+        400
+    );
+}
+Assert::exception(
+    static fn () => DerivativeGenerator::parseRequestPath('./_data/i/upload/2026/01/img-me.svg', $cfg),
+    HttpException::class,
+    '%a?%Disallowed extension%a?%',
+    403
+);
+
+// 9. Watermark scaling + xrepeat/yrepeat tiling (BUG-021 <= $dSize) + sharpen + COI crop
+$wmFile = $root . '/upload/2026/wm.png';
+file_put_contents($wmFile, 'WM_DATA');
+$wmParams = ImageStdParams::get_watermark();
+$wmParams->file = 'upload/2026/wm.png';
+$wmParams->min_size = [100, 100];
+$wmParams->xrepeat = 1;
+$wmParams->yrepeat = 1;
+$pSq = ImageStdParams::get_by_type(IMG_SQUARE);
+$pSq->sharpen = 15.0;
+$pSq->use_watermark = true;
+
+pwg_image::$ops = [];
+$parsedWm = DerivativeGenerator::parseRequestPath('./_data/i/upload/2026/test-me/shot-sq.jpg', $cfg);
+$wmRes = DerivativeGenerator::ensureGenerated(
+    $parsedWm,
+    ['id' => 23, 'path' => './upload/2026/test-me/shot.jpg', 'width' => 4000, 'height' => 3000, 'rotation' => 0, 'coi' => 'abmn'],
+    $root . '/',
+    $cfg,
+    static function (string $p): pwg_image {
+        $img = new pwg_image($p);
+        if (str_ends_with($p, 'wm.png')) {
+            $img->w = 300; // Larger than 120x120 square -> triggers watermark downscale!
+            $img->h = 200;
+        }
+        return $img;
+    }
+);
+Assert::true($wmRes->generatedNow);
+$composeOps = array_values(array_filter(pwg_image::$ops, static fn (array $o): bool => $o[0] === 'compose'));
+Assert::true(count($composeOps) >= 1);
+$cropOps = array_values(array_filter(pwg_image::$ops, static fn (array $o): bool => $o[0] === 'crop'));
+Assert::count(1, $cropOps);
+$wmParams->file = '';
+$pSq->use_watermark = false;
+
+// 10. Intermediate source fallback when opening cached intermediate throws (lines 298-309)
+$badInterm = $root . '/_data/i/upload/2026/test-me/shot-xl.jpg';
+file_put_contents($badInterm, 'CORRUPT_XL');
+touch($badInterm, time() + 5);
+@unlink($root . '/_data/i/upload/2026/test-me/shot-sm.jpg');
+$parsedSmFallback = DerivativeGenerator::parseRequestPath('./_data/i/upload/2026/test-me/shot-sm.jpg', $cfg);
+$smFallbackRes = DerivativeGenerator::ensureGenerated(
+    $parsedSmFallback,
+    ['id' => 23, 'path' => './upload/2026/test-me/shot.jpg', 'width' => 4000, 'height' => 3000, 'rotation' => 0, 'coi' => null],
+    $root . '/',
+    $cfg,
+    static function (string $p): pwg_image {
+        if (str_ends_with($p, 'shot-xl.jpg')) {
+            throw new \RuntimeException('Corrupt intermediate');
+        }
+        return new pwg_image($p);
+    }
+);
+Assert::true($smFallbackRes->generatedNow);
+
+// 11. SEC-007: Decompression bomb exceeding maxSourcePixels throws 422
+$tinyBudgetCfg = Config::fromPiwigoConf([
+    'piwigo_privacy_mode' => 'nginx',
+    'piwigo_privacy_max_source_pixels' => 1000,
+]);
+@unlink($root . '/_data/i/upload/2026/test-me/shot-th.jpg');
+$parsedBomb = DerivativeGenerator::parseRequestPath('./_data/i/upload/2026/test-me/shot-th.jpg', $tinyBudgetCfg);
+Assert::exception(
+    static fn () => DerivativeGenerator::ensureGenerated(
+        $parsedBomb,
+        ['id' => 23, 'path' => './upload/2026/test-me/shot.jpg', 'width' => 4000, 'height' => 3000, 'rotation' => 0, 'coi' => null],
+        $root . '/',
+        $tinyBudgetCfg
+    ),
+    HttpException::class,
+    '%a?%exceed safety limit%a?%',
+    422
+);
+
+// 12. SEC-009 & BUG-024: Real JPEG with TIFF/EXIF IFD0 Orientation=2 + Make tag triggers horizontal flip AND cached EXIF leak regeneration!
+$imReal = imagecreatetruecolor(200, 150);
+$rawGdJpg = $root . '/_data/tmp/base_gd.jpg';
+imagejpeg($imReal, $rawGdJpg, 85);
+$jpegBytes = (string) file_get_contents($rawGdJpg);
+
+// Build minimal valid APP1 Exif header (little-endian 'II', IFD0 with Orientation=2 and Make="Cam")
+$tiff = "II\x2a\x00\x08\x00\x00\x00"
+    . "\x02\x00"                                 // 2 entries in IFD0
+    . "\x0f\x01\x02\x00\x04\x00\x00\x00\x26\x00\x00\x00" // Tag 0x010F Make (ASCII, len 4, offset 38)
+    . "\x12\x01\x03\x00\x01\x00\x00\x00\x02\x00\x00\x00" // Tag 0x0112 Orientation = 2 (SHORT)
+    . "\x00\x00\x00\x00"                         // Next IFD = 0
+    . "Cam\x00";                                 // Offset 38: "Cam\0"
+$exifPayload = "Exif\x00\x00" . $tiff;
+$app1 = "\xFF\xE1" . pack('n', strlen($exifPayload) + 2) . $exifPayload;
+$exifJpgBytes = "\xFF\xD8" . $app1 . substr($jpegBytes, 2);
+
+$exifSrc = $root . '/upload/2026/exif_orient2.jpg';
+file_put_contents($exifSrc, $exifJpgBytes);
+touch($exifSrc, 1700000005);
+
+// Pre-seed cached derivative with unstripped EXIF bytes to verify cachedFileLeaksExif() forces regeneration!
+$staleExifDeriv = $root . '/_data/i/upload/2026/exif_orient2-th.jpg';
+file_put_contents($staleExifDeriv, $exifJpgBytes);
+touch($staleExifDeriv, time() + 10);
+
+$stripForceCfg = Config::fromPiwigoConf([
+    'piwigo_privacy_mode' => 'nginx',
+    'piwigo_privacy_strip_metadata' => true,
+]);
+$parsedExif = DerivativeGenerator::parseRequestPath('./_data/i/upload/2026/exif_orient2-th.jpg', $stripForceCfg);
+$regenRes = DerivativeGenerator::ensureGenerated(
+    $parsedExif,
+    ['id' => 99, 'path' => './upload/2026/exif_orient2.jpg', 'width' => null, 'height' => null, 'coi' => null],
+    $root . '/',
+    $stripForceCfg,
+    static fn (string $p): \PiwigoPrivacy\GdImageAdapter => new \PiwigoPrivacy\GdImageAdapter($p)
+);
+Assert::true($regenRes->generatedNow);
+if (function_exists('exif_read_data')) {
+    $afterExif = @exif_read_data($staleExifDeriv, 'IFD0', true);
+    Assert::false(isset($afterExif['IFD0']['Make']));
+}
+
+// 13. BUG-024: Mirrored EXIF Orientations 4 (flip v), 5 (270+h), 7 (90+h), and 1 (pwg_image::get_rotation_angle + single_update + rotate)
+foreach ([4, 5, 7, 1] as $orientCode) {
+    $tiffO = "II\x2a\x00\x08\x00\x00\x00\x01\x00"
+        . "\x12\x01\x03\x00\x01\x00\x00\x00" . pack('v', $orientCode) . "\x00\x00"
+        . "\x00\x00\x00\x00";
+    $payloadO = "Exif\x00\x00" . $tiffO;
+    $bytesO = "\xFF\xD8\xFF\xE1" . pack('n', strlen($payloadO) + 2) . $payloadO . substr($jpegBytes, 2);
+    $srcO = $root . '/upload/2026/orient_' . $orientCode . '.jpg';
+    file_put_contents($srcO, $bytesO);
+    $parsedO = DerivativeGenerator::parseRequestPath('./_data/i/upload/2026/orient_' . $orientCode . '-th.jpg', $cfg);
+    $resO = DerivativeGenerator::ensureGenerated(
+        $parsedO,
+        ['id' => 200 + $orientCode, 'path' => './upload/2026/orient_' . $orientCode . '.jpg', 'width' => 200, 'height' => 150, 'coi' => null],
+        $root . '/',
+        $cfg,
+        $orientCode === 1 ? null : static fn (string $p): \PiwigoPrivacy\GdImageAdapter => new \PiwigoPrivacy\GdImageAdapter($p)
+    );
+    Assert::true($resO->generatedNow);
+}
+Assert::true(count($GLOBALS['db_updates']) >= 1);
+
+// 14. Representative source derivative + mkgetdir() helper + trySwitchSource with rotation=1 and IMG_SQUARE
+if (!function_exists('mkgetdir')) {
+    define('MKGETDIR_DEFAULT', 7);
+    define('MKGETDIR_DIE_ON_ERROR', 4);
+    function mkgetdir(string $d, int $flags = 7): bool { return is_dir($d) || @mkdir($d, 0755, true); }
+}
+mkdir($root . '/upload/2026/pwg_representative', 0755, true);
+file_put_contents($root . '/upload/2026/pwg_representative/clip.jpg', $jpegBytes);
+$parsedRepD = DerivativeGenerator::parseRequestPath('./_data/i/upload/2026/pwg_representative/clip-sq.jpg', $cfg);
+$resRepD = DerivativeGenerator::ensureGenerated(
+    $parsedRepD,
+    ['id' => 301, 'path' => './upload/2026/clip.mp4', 'representative_ext' => 'jpg', 'width' => 1920, 'height' => 1080],
+    $root . '/',
+    $cfg
+);
+Assert::true($resRepD->generatedNow);
+
+// trySwitchSource with rotation=1 (270 deg) + IMG_SQUARE candidate check + quality cap on IMG_3XLARGE when no strip needed
+$keepExifCfg = Config::fromPiwigoConf([
+    'piwigo_privacy_mode' => 'nginx',
+    'show_exif' => true,
+    'piwigo_privacy_strip_metadata' => false,
+    'derivatives_strip_metadata_threshold' => 0,
+]);
+$parsed3xCap = DerivativeGenerator::parseRequestPath('./_data/i/upload/2026/newsub/rot_big-3x.jpg', $keepExifCfg);
+file_put_contents($root . '/upload/2026/test-me/rot_big.jpg', $jpegBytes);
+$parsedRotSq = DerivativeGenerator::parseRequestPath('./_data/i/upload/2026/test-me/rot_big-sq.jpg', $keepExifCfg);
+file_put_contents($root . '/_data/i/upload/2026/test-me/rot_big-xl.jpg', 'CACHED_XL');
+touch($root . '/_data/i/upload/2026/test-me/rot_big-xl.jpg', time() + 10);
+$resRotSq = DerivativeGenerator::ensureGenerated(
+    $parsedRotSq,
+    ['id' => 302, 'path' => './upload/2026/test-me/rot_big.jpg', 'width' => 4000, 'height' => 3000, 'rotation' => 1, 'coi' => null],
+    $root . '/',
+    $keepExifCfg
+);
+Assert::true($resRotSq->generatedNow);
+
+// 15. Remaining parseRequestPath error branches, trigger_change quality filter on 3XL, ../upload source resolution, and non-switched open failure
+$cuTiny = new DerivativeParams(SizingParams::classic(10, 10));
+$cuTinyTok = [];
+$cuTiny->add_url_tokens($cuTinyTok);
+ImageStdParams::$custom[implode('_', $cuTinyTok)] = time();
+
+foreach ([
+    './upload/2026/not_in_deriv_dir.jpg',
+    './_data/i/upload/2026/missing_ext',
+    './_data/i/upload/2026/empty_suffix-.jpg',
+    './_data/i/upload/2026/unknown-zz.jpg',
+    './_data/i/upload/2026/empty_custom-cu.jpg',
+    './_data/i/upload/2026/tiny-cu_s10.jpg',
+] as $badP) {
+    Assert::exception(
+        static fn () => DerivativeGenerator::parseRequestPath($badP, $cfg),
+        HttpException::class,
+        null,
+        400
+    );
+}
+
+if (!function_exists('trigger_change')) {
+    function trigger_change(string $e, mixed $val, mixed ...$args): mixed
+    {
+        return $e === 'derivative_quality' ? 72 : $val;
+    }
+}
+$extSub = create_test_temp_dir('pwg_dg_parent_');
+mkdir($extSub . '/piwigo/upload', 0755, true);
+mkdir($extSub . '/piwigo/galleries', 0755, true);
+mkdir($extSub . '/piwigo/_data/tmp', 0755, true);
+mkdir($extSub . '/upload/2026', 0755, true);
+file_put_contents($extSub . '/upload/2026/parent_3x.jpg', $jpegBytes);
+
+$parent3xCfg = Config::fromPiwigoConf([
+    'piwigo_privacy_mode' => 'nginx',
+    'upload_dir' => '../upload',
+    'show_exif' => true,
+    'piwigo_privacy_strip_metadata' => false,
+    'derivatives_strip_metadata_threshold' => 0,
+]);
+$parsedParent3x = DerivativeGenerator::parseRequestPath('./_data/i/upload/2026/parent_3x-3x.jpg', $parent3xCfg);
+$resParent3x = DerivativeGenerator::ensureGenerated(
+    $parsedParent3x,
+    ['id' => 401, 'path' => '../upload/2026/parent_3x.jpg', 'width' => 4000, 'height' => 3000, 'rotation' => 0, 'coi' => null],
+    $extSub . '/piwigo/',
+    $parent3xCfg
+);
+Assert::true($resParent3x->generatedNow);
+
+// Direct open failure when switched === null rethrows cleanly (line 299)
+@unlink($extSub . '/piwigo/_data/i/upload/2026/parent_3x-3x.jpg');
+Assert::exception(
+    static fn () => DerivativeGenerator::ensureGenerated(
+        $parsedParent3x,
+        ['id' => 401, 'path' => '../upload/2026/parent_3x.jpg', 'width' => 4000, 'height' => 3000, 'rotation' => 0, 'coi' => null],
+        $extSub . '/piwigo/',
+        $parent3xCfg,
+        static function (string $p): pwg_image { throw new \RuntimeException('Open fail'); }
+    ),
+    \RuntimeException::class,
+    'Open fail'
+);
+
+
+
