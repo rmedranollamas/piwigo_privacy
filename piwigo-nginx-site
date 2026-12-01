@@ -1,21 +1,21 @@
-# Piwigo + piwigo_privacy (2026) — Production Nginx Server Configuration
+# Piwigo + piwigo_privacy (2026) — Hardened Production Nginx Server Configuration
 #
 # Key guarantees:
 # - Uses ^~ prefix locations on /upload/, /galleries/, /_data/i/ and /_pwg_priv/*
 #   so static regex caching rules (location ~* \.(jpg|png|webp|mp4)$) can NEVER
 #   bypass access control.
-# - Routes /i.php (and clean /i variants) through get.php for full Piwigo
-#   on-the-fly derivative generation (all derivative_url_style modes: 0, 1, 2).
-# - Hands authorized media back to Nginx via scoped internal aliases (/_pwg_priv/)
-#   for zero-copy HTTP/2 & HTTP/3 delivery, accurate MIME types, and 206 Ranges.
+# - Case-insensitive fallback gatekeeper protects SMB/CIFS/NAS mounts (/Upload/, /Galleries/).
+# - Blocks PATH_INFO execution bypasses on internal PHP files (\.inc\.php(?:/|$), /plugins/.*\.php(?:/|$)).
+# - Blocks symlink escapes inside the webroot via disable_symlinks on from=$document_root.
+# - Hands authorized media back to Nginx via scoped internal aliases (/_pwg_priv/{upload,galleries,_data/i}/).
+#   (Theme & plugin derivatives are always materialized into _data/i/ and never served raw.)
 # - Sets client_max_body_size 128m for Piwigo's chunked uploaders (default 2MB > Nginx 1MB default).
-# - Locks down /local/, /install/, /include/, /_data/logs/, dotfiles, while
-#   preserving /.well-known/acme-challenge/ for Let's Encrypt TLS renewals.
+# - Locks down /local/, /install/, /include/, /_data/logs/, dotfiles, and backup/test files,
+#   while preserving /.well-known/acme-challenge/ for Let's Encrypt TLS renewals.
 #
 # Subfolder installs (e.g. https://example.com/piwigo/):
-#   Prefix the Piwigo locations below with /piwigo (e.g. location ^~ /piwigo/upload/,
-#   set $pwg_get '/piwigo/plugins/piwigo_privacy/get.php', location ^~ /_pwg_priv/...).
-#   The plugin automatically strips the subdirectory prefix from SCRIPT_NAME.
+#   Set $pwg_prefix "/piwigo"; below, prefix the external locations with /piwigo,
+#   and set a unique $conf['piwigo_privacy_internal_prefix'] if hosting multiple galleries on one server.
 
 server {
 	listen 80;
@@ -26,11 +26,17 @@ server {
 	# http2 on;
 	# ssl_certificate     /etc/letsencrypt/live/piwigo.example.com/fullchain.pem;
 	# ssl_certificate_key /etc/letsencrypt/live/piwigo.example.com/privkey.pem;
+	# Note on Nginx add_header inheritance: any location block with add_header drops
+	# server-level add_header directives (such as Strict-Transport-Security or Alt-Svc).
+	# Repeat HSTS / Alt-Svc inside /_pwg_priv/* (or use add_header_inherit merge; on Nginx >= 1.29.3).
 
 	server_name piwigo.localhost;
 	root /var/www/piwigo;
 
 	index index.php index.html index.htm;
+
+	# Prevent symlink escapes across synchronized galleries/ and upload/ trees.
+	disable_symlinks on from=$document_root;
 
 	# Piwigo's chunked web uploader defaults to 2MB chunks (exceeds Nginx 1MB default).
 	client_max_body_size 128m;
@@ -40,6 +46,8 @@ server {
 
 	# Adjust to match your PHP 8.2+ FPM socket or TCP upstream (e.g. 127.0.0.1:9000).
 	set $php_fpm_upstream unix:/run/php-fpm/www.sock;
+	set $pwg_prefix       "";
+	set $pwg_get          "$pwg_prefix/plugins/piwigo_privacy/get.php";
 
 	location / {
 		try_files $uri $uri/ =404;
@@ -87,9 +95,9 @@ server {
 	}
 
 	# Combined public CSS/JS assets MUST remain publicly readable.
+	# Uses `expires` rather than `add_header Cache-Control` to avoid duplicate headers & preserve server HSTS.
 	location ^~ /_data/combined/ {
 		expires 30d;
-		add_header Cache-Control "public, max-age=2592000";
 		try_files $uri =404;
 	}
 
@@ -99,27 +107,31 @@ server {
 		deny all;
 	}
 
-	# Prevent direct execution or download of internal *.inc.php and helper configs.
-	location ~* \.inc\.php$ {
+	# Block backup, SQL dump, template, test, and lock artifacts gallery-wide.
+	location ~* (?:\.(?:bak|orig|old|save|sql|swp|phpt|tpl|neon|dist|lock)|~)$ {
+		deny all;
+	}
+
+	# Prevent direct execution or download of internal *.inc.php and internal PHP scripts (including PATH_INFO).
+	location ~* \.inc\.php(?:/|$) {
+		deny all;
+	}
+
+	location ~* ^/(?:plugins|themes|language|admin/include|admin/themes)/.*\.php(?:/|$) {
 		deny all;
 	}
 
 	# Note: if installed under a non-standard folder (e.g. piwigo_privacy-master),
 	# update /plugins/piwigo_privacy/ below to match the actual directory name.
-	location ^~ /plugins/piwigo_privacy/include/ {
-		deny all;
-	}
-
-	location ^~ /plugins/piwigo_privacy/tests/ {
-		deny all;
-	}
-
 	location ~ ^/plugins/piwigo_privacy/(?!get\.php$|default\.png$) {
 		deny all;
 	}
 
-	location ~ ^/(plugins|themes|language|admin/include|admin/themes)/.*\.php$ {
-		deny all;
+	# Prevent mobile image libraries (SDWebImage/Glide) from caching the denied placeholder.
+	location = /plugins/piwigo_privacy/default.png {
+		add_header Cache-Control "private, no-store" always;
+		add_header X-Content-Type-Options "nosniff" always;
+		try_files $uri =404;
 	}
 
 	# ------------------------------------------------------------------
@@ -159,68 +171,37 @@ server {
 		add_header Content-Security-Policy $upstream_http_content_security_policy always;
 	}
 
-	location ^~ /_pwg_priv/themes/ {
-		internal;
-		alias /var/www/piwigo/themes/;
-		add_header Vary $upstream_http_vary always;
-		add_header X-Content-Type-Options $upstream_http_x_content_type_options always;
-		add_header Cross-Origin-Resource-Policy $upstream_http_cross_origin_resource_policy always;
-		add_header Referrer-Policy $upstream_http_referrer_policy always;
-		add_header Content-Security-Policy $upstream_http_content_security_policy always;
-	}
-
-	location ^~ /_pwg_priv/plugins/ {
-		internal;
-		alias /var/www/piwigo/plugins/;
-		add_header Vary $upstream_http_vary always;
-		add_header X-Content-Type-Options $upstream_http_x_content_type_options always;
-		add_header Cross-Origin-Resource-Policy $upstream_http_cross_origin_resource_policy always;
-		add_header Referrer-Policy $upstream_http_referrer_policy always;
-		add_header Content-Security-Policy $upstream_http_content_security_policy always;
-	}
-
 	# ------------------------------------------------------------------
 	# Transparent Privacy Gatekeeper (Canonical Media + i.php Derivatives)
 	# Notice ^~ halts regex matching so static-caching regex blocks cannot leak files.
 	# ------------------------------------------------------------------
 	location ^~ /upload/ {
 		include fastcgi_params;
-		fastcgi_param SCRIPT_FILENAME $document_root/plugins/piwigo_privacy/get.php;
-		fastcgi_param SCRIPT_NAME     /plugins/piwigo_privacy/get.php;
+		fastcgi_param SCRIPT_FILENAME $document_root$pwg_get;
+		fastcgi_param SCRIPT_NAME     $pwg_get;
 		fastcgi_pass  $php_fpm_upstream;
 	}
 
 	location ^~ /galleries/ {
 		include fastcgi_params;
-		fastcgi_param SCRIPT_FILENAME $document_root/plugins/piwigo_privacy/get.php;
-		fastcgi_param SCRIPT_NAME     /plugins/piwigo_privacy/get.php;
+		fastcgi_param SCRIPT_FILENAME $document_root$pwg_get;
+		fastcgi_param SCRIPT_NAME     $pwg_get;
 		fastcgi_pass  $php_fpm_upstream;
 	}
 
 	location ^~ /_data/i/ {
 		include fastcgi_params;
-		fastcgi_param SCRIPT_FILENAME $document_root/plugins/piwigo_privacy/get.php;
-		fastcgi_param SCRIPT_NAME     /plugins/piwigo_privacy/get.php;
+		fastcgi_param SCRIPT_FILENAME $document_root$pwg_get;
+		fastcgi_param SCRIPT_NAME     $pwg_get;
 		fastcgi_pass  $php_fpm_upstream;
 	}
 
-	# Route ALL i.php / clean /i derivative URL forms through get.php access control:
-	# - /i.php?/upload/...-me.jpg
-	# - /i.php/upload/...-me.jpg
-	# - /i?/upload/...-me.jpg
-	# - /i/upload/...-me.jpg
-	location ~ ^/i(?:\.php)?(?:/|$) {
+	# Case-insensitive fallback gatekeeper: routes i.php / clean /i, legacy /<id>/... URLs,
+	# and protects SMB/CIFS/NAS case-insensitive mounts (/Upload/, /Galleries/).
+	location ~* ^/(?:[1-9]\d*/)?(?:upload|galleries|_data/i|i(?:\.php)?)(?:/|$) {
 		include fastcgi_params;
-		fastcgi_param SCRIPT_FILENAME $document_root/plugins/piwigo_privacy/get.php;
-		fastcgi_param SCRIPT_NAME     /plugins/piwigo_privacy/get.php;
-		fastcgi_pass  $php_fpm_upstream;
-	}
-
-	# Backwards-compatible legacy prefix URLs from piwigo_privacy v1.x (/<id>/upload/...).
-	location ~ ^/\d+/(?:upload|galleries|_data/i|i\.php|i)(?:/|$) {
-		include fastcgi_params;
-		fastcgi_param SCRIPT_FILENAME $document_root/plugins/piwigo_privacy/get.php;
-		fastcgi_param SCRIPT_NAME     /plugins/piwigo_privacy/get.php;
+		fastcgi_param SCRIPT_FILENAME $document_root$pwg_get;
+		fastcgi_param SCRIPT_NAME     $pwg_get;
 		fastcgi_pass  $php_fpm_upstream;
 	}
 
@@ -239,7 +220,6 @@ server {
 	# ------------------------------------------------------------------
 	location ~* \.(?:css|js|woff2?|ttf|eot|ico)$ {
 		expires 7d;
-		add_header Cache-Control "public, max-age=604800";
 		try_files $uri =404;
 	}
 

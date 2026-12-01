@@ -4,83 +4,353 @@ declare(strict_types=1);
 namespace PiwigoPrivacy;
 
 /**
- * Handles session cache-limiter neutralization, Piwigo 16 stateless X-PIWIGO-API
- * authentication, and immediate session lock release before heavy media work.
+ * Handles session cache-limiter neutralization, bootstrap superglobal scrubbing,
+ * stateless Piwigo 16 X-PIWIGO-API and ?auth= authentication, user_cache verification,
+ * and immediate session lock release before heavy media processing.
  */
 final class Authenticator
 {
+    private const API_KEY_PATTERN = '/^pkid-\d{8}-[a-zA-Z0-9]{20}:[a-zA-Z0-9]{40}$/';
+    private const AUTH_PARAM_PATTERN = '/^[a-zA-Z0-9:_-]{16,128}$/';
+
+    private static bool $earlyApiAuthenticated = false;
+    private static ?HttpException $earlyAuthException = null;
+    private static bool $bootStateless = false;
+    /** @var string[] */
+    private static array $bootCookieNames = [];
+
     /**
      * Must be invoked before including Piwigo's include/common.inc.php so PHP's
      * session module never emits "Cache-Control: public, max-age=10800".
      */
     public static function prepareSessionHeaders(): void
     {
-        if (PHP_SAPI !== 'cli' || session_status() === PHP_SESSION_NONE) {
+        if (session_status() === PHP_SESSION_NONE && !headers_sent()) {
             @session_cache_limiter('');
         }
     }
 
     /**
-     * Completes authentication after common.inc.php runs, supporting Piwigo 16
-     * HTTP_X_PIWIGO_API keys even outside ws.php, and closes the PHP session lock
-     * immediately so HTTP/2 concurrent thumbnail/video requests never serialize.
+     * Neutralizes stateful/cache-bypassing query/server variables before common.inc.php runs.
      *
-     * @param array<string, mixed> $server
-     * @param array<string, mixed> $userRef Synchronized with authenticated global $user
-     * @throws HttpException if an invalid X-PIWIGO-API header is supplied
+     * @param array<string|int, mixed> $get
+     * @param array<string|int, mixed> $post
+     * @param array<string|int, mixed> $request
+     * @param array<string|int, mixed> $cookie
+     * @param array<mixed> $server
+     * @return array{statelessAuthKey: ?string, hadSessionCookie: bool}
+     */
+    public static function scrubBootstrapSuperglobals(
+        array &$get,
+        array &$post,
+        array &$request,
+        array &$cookie,
+        array &$server,
+    ): array {
+        self::$earlyApiAuthenticated = false;
+        self::$earlyAuthException = null;
+
+        $statelessAuthKey = null;
+        if (isset($get['auth']) && is_string($get['auth'])) {
+            $trimmedAuth = trim($get['auth']);
+            if ($trimmedAuth !== '') {
+                $statelessAuthKey = $trimmedAuth;
+            }
+        }
+
+        unset(
+            $get['act'],
+            $request['act'],
+            $get['auth'],
+            $request['auth'],
+            $get['method'],
+            $post['method'],
+            $request['method'],
+            $server['REDIRECT_URL'],
+            $server['REDIRECT_SCRIPT_NAME']
+        );
+
+        foreach (array_keys($get) as $key) {
+            if (is_string($key) && str_starts_with($key, 'ato_')) {
+                unset($get[$key], $request[$key]);
+            }
+        }
+
+        $hasApiHeader = isset($server['HTTP_X_PIWIGO_API'])
+            && is_string($server['HTTP_X_PIWIGO_API'])
+            && trim($server['HTTP_X_PIWIGO_API']) !== '';
+
+        self::$bootStateless = ($hasApiHeader || $statelessAuthKey !== null);
+        if (self::$bootStateless) {
+            defined('PWG_API_KEY_REQUEST') or define('PWG_API_KEY_REQUEST', true);
+            $cookie = [];
+            self::$bootCookieNames = [];
+            $hadSessionCookie = false;
+        } else {
+            self::$bootCookieNames = array_map('strval', array_keys($cookie));
+            $sessName = session_name();
+            $hadSessionCookie = ($sessName !== false && isset($cookie[$sessName])) || isset($cookie['pwg_id']);
+        }
+
+        return [
+            'statelessAuthKey' => $statelessAuthKey,
+            'hadSessionCookie' => $hadSessionCookie,
+        ];
+    }
+
+    /**
+     * Invoked at priority 1 during Piwigo's user_init inside common.inc.php so X-PIWIGO-API
+     * and ?auth= authenticate before gallery_locked (common.inc.php:316) and init (376).
+     *
+     * @param array<mixed> $server
+     */
+    public static function handleEarlyUserInit(array $server, ?string $statelessAuthKey = null): void
+    {
+        global $user;
+        if (!is_array($user)) {
+            $user = [];
+        }
+
+        try {
+            $didAuth = self::performStatelessAuth($server, $user, $statelessAuthKey, notifyUserInit: false);
+            if ($didAuth) {
+                self::$earlyApiAuthenticated = true;
+            }
+        } catch (HttpException $e) {
+            self::$earlyAuthException = $e;
+        }
+    }
+
+    /**
+     * Completes authentication, verifies user permission cache integrity (SEC-001),
+     * releases session locks immediately, and returns an immutable AuthenticatedPrincipal.
+     *
+     * @param array<mixed> $server
+     * @param array<mixed> $userRef
+     * @throws HttpException
+     */
+    public static function authenticate(
+        array $server,
+        array &$userRef,
+        ?string $statelessAuthKey = null,
+        ?bool $hadSessionCookie = null,
+    ): AuthenticatedPrincipal {
+        global $user, $page;
+
+        if (!is_array($user)) {
+            $user = $userRef;
+        }
+
+        if (self::$earlyAuthException !== null) {
+            $err = self::$earlyAuthException;
+            self::$earlyAuthException = null;
+            self::$earlyApiAuthenticated = false;
+            self::releaseSessionLock(true, $hadSessionCookie ?? false);
+            throw $err;
+        }
+
+        $apiHeader = self::extractApiHeader($server);
+        $isStateless = ($apiHeader !== '' || ($statelessAuthKey !== null && $statelessAuthKey !== ''));
+
+        if ($isStateless && !self::$earlyApiAuthenticated) {
+            try {
+                self::performStatelessAuth($server, $user, $statelessAuthKey, notifyUserInit: true);
+            } catch (HttpException $e) {
+                self::releaseSessionLock(true, $hadSessionCookie ?? false);
+                throw $e;
+            }
+        }
+
+        // Reset flag for subsequent in-process calls (e.g. unit tests).
+        self::$earlyApiAuthenticated = false;
+
+        // SEC-001: Ensure user_cache permissions were actually loaded (never bypassed via user_use_cache=false).
+        $cacheBypassed = is_array($page) && (($page['user_use_cache'] ?? true) === false);
+        $cacheMissing = !array_key_exists('forbidden_categories', $user) || (($user['need_update'] ?? false) === true);
+        if (!$isStateless && ($cacheBypassed || $cacheMissing) && \function_exists('build_user')) {
+            $uid = isset($user['id']) && is_numeric($user['id']) ? (int) $user['id'] : 0;
+            if ($uid > 0) {
+                $rebuilt = \build_user($uid, true);
+                if ($rebuilt !== []) {
+                    $user = $rebuilt;
+                }
+            }
+        }
+
+        $userRef = $user;
+
+        $isAdmin = \function_exists('is_admin') ? (bool) \is_admin() : false;
+        $isGuest = \function_exists('is_a_guest') ? (bool) \is_a_guest() : true;
+        $requiredGuest = defined('ACCESS_GUEST') ? (int) constant('ACCESS_GUEST') : 1;
+        $statusAuthorized = \function_exists('is_autorize_status')
+            ? (bool) \is_autorize_status($requiredGuest)
+            : true;
+
+        $enabledHighRaw = $user['enabled_high'] ?? false;
+        $enabledHigh = $isAdmin || Config::toBool($enabledHighRaw);
+
+        $cacheVerified = array_key_exists('forbidden_categories', $user)
+            && (($user['need_update'] ?? false) !== true);
+
+        $principal = new AuthenticatedPrincipal(
+            userId: isset($user['id']) && is_numeric($user['id']) ? (int) $user['id'] : 0,
+            isAdmin: $isAdmin,
+            isGuest: $isGuest,
+            statusAuthorized: $statusAuthorized,
+            level: isset($user['level']) && is_numeric($user['level']) ? (int) $user['level'] : 0,
+            enabledHigh: $enabledHigh,
+            forbiddenCategories: isset($user['forbidden_categories']) && is_scalar($user['forbidden_categories'])
+                ? (string) $user['forbidden_categories']
+                : '',
+            imageAccessType: isset($user['image_access_type']) && is_string($user['image_access_type'])
+                ? $user['image_access_type']
+                : 'NOT IN',
+            imageAccessList: isset($user['image_access_list']) && is_scalar($user['image_access_list'])
+                ? (string) $user['image_access_list']
+                : '',
+            permissionCacheVerified: $cacheVerified,
+        );
+
+        self::releaseSessionLock($isStateless, $hadSessionCookie ?? self::hasSessionCookie());
+
+        return $principal;
+    }
+
+    /**
+     * Backwards-compatible wrapper retained for callers/tests.
+     *
+     * @param array<mixed> $server
+     * @param array<mixed> $userRef
+     * @throws HttpException
      */
     public static function authenticateAndReleaseLock(array $server, array &$userRef = []): void
     {
-        global $user;
+        self::authenticate($server, $userRef);
+    }
 
-        $apiHeader = isset($server['HTTP_X_PIWIGO_API']) && is_string($server['HTTP_X_PIWIGO_API'])
-            ? trim($server['HTTP_X_PIWIGO_API'])
-            : '';
-
-        if ($apiHeader !== '') {
-            if (!function_exists('auth_key_login') || !function_exists('build_user')) {
-                self::releaseSessionLock(true);
-                throw new HttpException(401, 'API key authentication unavailable');
-            }
-
-            $escapedHeader = function_exists('pwg_db_real_escape_string')
-                ? pwg_db_real_escape_string($apiHeader)
-                : $apiHeader;
-
-            $authenticated = auth_key_login($escapedHeader, true);
-            if (!$authenticated) {
-                self::releaseSessionLock(true);
-                throw new HttpException(401, 'Invalid api_key');
-            }
-
-            $userId = is_array($user) && isset($user['id']) ? (int) $user['id'] : 0;
-            $user = build_user($userId, true);
-            if (function_exists('trigger_notify')) {
-                trigger_notify('user_init', $user);
-            }
-            if (func_num_args() >= 2) {
-                $userRef = $user;
-            }
-
-            self::releaseSessionLock(true);
+    public static function releaseSessionLock(bool $stateless = false, ?bool $hadSessionCookie = null): void
+    {
+        if (session_status() !== PHP_SESSION_ACTIVE) {
             return;
         }
 
-        self::releaseSessionLock(false);
+        $hasCookie = $hadSessionCookie ?? self::hasSessionCookie();
+
+        if ($stateless) {
+            if (!$hasCookie) {
+                @session_destroy();
+            } else {
+                @session_abort();
+            }
+            if (!headers_sent() && function_exists('header_remove')) {
+                @header_remove('Set-Cookie');
+            }
+            return;
+        }
+
+        if (!$hasCookie) {
+            // Cookieless read-only guest/pshare media hits must not mint orphan sessions or Set-Cookie headers.
+            @session_destroy();
+            if (!headers_sent() && function_exists('header_remove')) {
+                @header_remove('Set-Cookie');
+            }
+            return;
+        }
+
+        @session_write_close();
     }
 
-    public static function releaseSessionLock(bool $stateless = false): void
-    {
-        if (session_status() === PHP_SESSION_ACTIVE) {
-            if ($stateless) {
-                @session_abort();
-                $sessName = session_name();
-                if ($sessName !== false && !isset($_COOKIE[$sessName]) && !headers_sent() && function_exists('header_remove')) {
-                    @header_remove('Set-Cookie');
-                }
-            } else {
-                @session_write_close();
+    /**
+     * @param array<mixed> $server
+     * @param array<mixed> $user
+     * @throws HttpException
+     */
+    private static function performStatelessAuth(
+        array $server,
+        array &$user,
+        ?string $statelessAuthKey,
+        bool $notifyUserInit,
+    ): bool {
+        $apiHeader = self::extractApiHeader($server);
+        if ($apiHeader !== '') {
+            if (strlen($apiHeader) > 256 || !self::isValidApiHeaderFormat($apiHeader)) {
+                throw new HttpException(401, 'Invalid api_key');
             }
+            self::loginWithKeyAndBuildUser($apiHeader, $user, $notifyUserInit);
+            return true;
         }
+
+        if ($statelessAuthKey !== null && $statelessAuthKey !== '') {
+            if (preg_match(self::AUTH_PARAM_PATTERN, $statelessAuthKey) !== 1) {
+                throw new HttpException(401, 'Invalid auth_key');
+            }
+            self::loginWithKeyAndBuildUser($statelessAuthKey, $user, $notifyUserInit);
+            return true;
+        }
+
+        return false;
+    }
+
+    /**
+     * @param array<mixed> $user
+     * @throws HttpException
+     */
+    private static function loginWithKeyAndBuildUser(string $rawKey, array &$user, bool $notifyUserInit): void
+    {
+        if (!\function_exists('auth_key_login') || !\function_exists('build_user')) {
+            throw new HttpException(401, 'API key authentication unavailable');
+        }
+
+        $escaped = \function_exists('pwg_db_real_escape_string')
+            ? (string) \pwg_db_real_escape_string($rawKey)
+            : addslashes($rawKey);
+
+        $authenticated = (bool) \auth_key_login($escaped, true);
+        if (!$authenticated) {
+            throw new HttpException(401, 'Invalid api_key');
+        }
+
+        $userId = isset($user['id']) && is_numeric($user['id']) ? (int) $user['id'] : 0;
+        if ($userId <= 0) {
+            throw new HttpException(401, 'Invalid api_key');
+        }
+
+        $built = \build_user($userId, true);
+        $user = $built !== [] ? $built : ['id' => $userId];
+        if ($notifyUserInit && \function_exists('trigger_notify')) {
+            \trigger_notify('user_init', $user);
+        }
+    }
+
+    /**
+     * @param array<mixed> $server
+     */
+    private static function extractApiHeader(array $server): string
+    {
+        if (!isset($server['HTTP_X_PIWIGO_API']) || !is_string($server['HTTP_X_PIWIGO_API'])) {
+            return '';
+        }
+        return trim($server['HTTP_X_PIWIGO_API']);
+    }
+
+    private static function isValidApiHeaderFormat(string $header): bool
+    {
+        if (preg_match(self::API_KEY_PATTERN, $header) === 1) {
+            return true;
+        }
+        // Allow printable ASCII key:secret pairs for test/custom providers while blocking control/SQL meta chars.
+        return preg_match('/^[a-zA-Z0-9_-]{4,64}:[a-zA-Z0-9_-]{4,128}$/', $header) === 1;
+    }
+
+    private static function hasSessionCookie(): bool
+    {
+        if (self::$bootStateless) {
+            return false;
+        }
+        $sessName = session_name();
+        if ($sessName === false) {
+            return false;
+        }
+        return in_array($sessName, self::$bootCookieNames, true) || isset($_COOKIE[$sessName]);
     }
 }

@@ -8,33 +8,32 @@ declare(strict_types=1);
 // | GNU General Public License v2.0 or later                              |
 // +-----------------------------------------------------------------------+
 
-spl_autoload_register(static function (string $class): void {
-    $prefix = 'PiwigoPrivacy\\';
-    if (!str_starts_with($class, $prefix)) {
-        return;
-    }
-    $relative = substr($class, strlen($prefix));
-    if (str_contains($relative, '..') || str_contains($relative, "\0")) {
-        return;
-    }
-    $file = __DIR__ . '/include/' . str_replace('\\', '/', $relative) . '.php';
-    if (is_file($file)) {
-        require_once $file;
-    }
-});
+require_once __DIR__ . '/include/autoload.php';
+
+if (PHP_SAPI !== 'cli') {
+    @ini_set('zlib.output_compression', '0');
+    ob_start();
+}
+
+define('PWG_PRIVACY_GATEKEEPER', true);
 
 PiwigoPrivacy\Authenticator::prepareSessionHeaders();
+$pwgPrivacyBootState = PiwigoPrivacy\Authenticator::scrubBootstrapSuperglobals(
+    $_GET,
+    $_POST,
+    $_REQUEST,
+    $_COOKIE,
+    $_SERVER
+);
+$GLOBALS['pwg_privacy_stateless_auth'] = $pwgPrivacyBootState['statelessAuthKey'];
 
 if (!defined('PHPWG_ROOT_PATH')) {
     $pwgRoot = '../../';
-    if (!is_file(__DIR__ . '/../../include/common.inc.php')) {
-        $cwd = getcwd();
-        if (is_string($cwd) && is_file($cwd . '/../../include/common.inc.php')) {
-            $resolved = realpath($cwd . '/../..');
-            if ($resolved !== false) {
-                $pwgRoot = rtrim($resolved, DIRECTORY_SEPARATOR) . '/';
-            }
-        } elseif (isset($_SERVER['SCRIPT_FILENAME']) && is_string($_SERVER['SCRIPT_FILENAME'])) {
+    $cwd = getcwd();
+    if (!is_file(__DIR__ . '/../../include/common.inc.php')
+        && (!is_string($cwd) || !is_file($cwd . '/../../include/common.inc.php'))
+    ) {
+        if (isset($_SERVER['SCRIPT_FILENAME']) && is_string($_SERVER['SCRIPT_FILENAME'])) {
             $candidateRoot = dirname($_SERVER['SCRIPT_FILENAME'], 3) . '/';
             if (is_file($candidateRoot . 'include/common.inc.php')) {
                 $pwgRoot = $candidateRoot;
@@ -47,29 +46,50 @@ if (!defined('PHPWG_ROOT_PATH')) {
 include_once PHPWG_ROOT_PATH . 'include/common.inc.php';
 include_once PHPWG_ROOT_PATH . 'include/functions_picture.inc.php';
 
-global $conf, $user;
-$confArr = is_array($conf ?? null) ? $conf : [];
-if (!is_array($user ?? null)) {
+global $conf, $user, $pwg_loaded_plugins;
+$confArr = is_array($conf) ? $conf : [];
+if (!empty($GLOBALS['pwg_privacy_was_gallery_locked'])) {
+    $confArr['gallery_locked'] = true;
+}
+if (!is_array($user)) {
     $user = [];
 }
 
-defined('PWG_DERIVATIVE_DIR') or define('PWG_DERIVATIVE_DIR', ($confArr['data_location'] ?? '_data/') . 'i/');
-
-$pluginDirName = basename(__DIR__);
-if (isset($_SERVER['SCRIPT_NAME']) && is_string($_SERVER['SCRIPT_NAME'])
-    && preg_match('#/plugins/([^/]+)/get\.php$#', $_SERVER['SCRIPT_NAME'], $dirMatch) === 1
-) {
-    $pluginDirName = $dirMatch[1];
-}
+$pluginDirName = PiwigoPrivacy\Config::resolvePluginDirName(
+    __DIR__,
+    $_SERVER,
+    is_array($pwg_loaded_plugins) ? $pwg_loaded_plugins : null,
+    PHPWG_ROOT_PATH . 'plugins/'
+);
 
 $config = PiwigoPrivacy\Config::fromPiwigoConf($confArr, $pluginDirName);
+defined('PWG_DERIVATIVE_DIR') or define('PWG_DERIVATIVE_DIR', $config->derivativeDir);
+
 $responder = new PiwigoPrivacy\MediaResponder();
 $absoluteRootUrl = PiwigoPrivacy\RequestParser::resolveBasePath($_SERVER, $config);
-if (function_exists('get_absolute_root_url')) {
+if ($config->basePath === null && function_exists('get_absolute_root_url')) {
     $pwgAbs = (string) get_absolute_root_url(false);
     if ($pwgAbs !== '' && preg_match('#/plugins/[^/]+/$#', $pwgAbs) !== 1) {
-        $absoluteRootUrl = $pwgAbs;
+        $parsedPath = parse_url($pwgAbs, PHP_URL_PATH);
+        $absoluteRootUrl = (is_string($parsedPath) && $parsedPath !== '')
+            ? '/' . ltrim(rtrim($parsedPath, '/') . '/', '/')
+            : '/';
     }
+}
+
+// Fail closed (503) if the plugin was deactivated in Piwigo Admin while web server rules still route here.
+if (isset($pwg_loaded_plugins)
+    && is_array($pwg_loaded_plugins)
+    && (function_exists('load_plugins') || $pwg_loaded_plugins !== [])
+    && !isset($pwg_loaded_plugins[$pluginDirName])
+) {
+    PiwigoPrivacy\Authenticator::releaseSessionLock(true, null);
+    $responder->sendError(
+        new PiwigoPrivacy\HttpException(503, 'Plugin inactive'),
+        $config,
+        $absoluteRootUrl
+    );
+    return;
 }
 
 PiwigoPrivacy\FrontController::handle(
@@ -78,5 +98,8 @@ PiwigoPrivacy\FrontController::handle(
     $user,
     PHPWG_ROOT_PATH,
     $responder,
-    $absoluteRootUrl
+    $absoluteRootUrl,
+    null,
+    $pwgPrivacyBootState['statelessAuthKey'],
+    null
 );
