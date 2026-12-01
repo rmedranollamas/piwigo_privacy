@@ -10,12 +10,22 @@ namespace PiwigoPrivacy;
  */
 final class RequestParser
 {
+    public const PSHARE_KEY_REGEX = '/^[a-zA-Z0-9]{30}$/';
+    private const AUTH_KEY_REGEX = '/^[a-zA-Z0-9:_-]{16,128}$/';
+
     /**
-     * @param array<string, mixed> $server
-     * @throws HttpException on invalid syntax, non-numeric IDs, or path traversal attempts
+     * @param array<mixed> $server
+     * @throws HttpException on unsupported methods, invalid syntax, non-numeric IDs, or traversal
      */
     public static function parse(array $server, Config $config): ParsedRequest
     {
+        $method = strtoupper(isset($server['REQUEST_METHOD']) && is_string($server['REQUEST_METHOD']) && $server['REQUEST_METHOD'] !== ''
+            ? trim($server['REQUEST_METHOD'])
+            : 'GET');
+        if ($method !== 'GET' && $method !== 'HEAD') {
+            throw new HttpException(405, 'Method Not Allowed');
+        }
+
         $rawUri = isset($server['REQUEST_URI']) && is_string($server['REQUEST_URI'])
             ? $server['REQUEST_URI']
             : '';
@@ -44,76 +54,50 @@ final class RequestParser
         }
 
         $basePath = self::resolveBasePath($server, $config);
-        if ($basePath !== '/') {
-            if (!str_starts_with($rawUriPath, $basePath)) {
-                throw new HttpException(400, 'Request URI outside configured base path');
-            }
-            $relUriPath = substr($rawUriPath, strlen($basePath));
-        } else {
-            $relUriPath = ltrim($rawUriPath, '/');
-        }
+        $relUriPath = self::stripBasePathPrefix($rawUriPath, $basePath);
 
-        $queryParams = [];
-        if ($rawQuery !== '') {
-            parse_str($rawQuery, $queryParams);
-        }
-
-        $ajaxload = isset($queryParams['ajaxload']) && $queryParams['ajaxload'] === 'true';
-        $cacheBuster = array_key_exists('b', $queryParams);
-        $pshareKey = (isset($queryParams['pshare']) && is_string($queryParams['pshare'])
-            && preg_match('/^[a-zA-Z0-9]{30}$/', $queryParams['pshare']) === 1)
-            ? $queryParams['pshare']
-            : null;
+        $queryParams = self::parseRawQuery($rawQuery);
+        $ajaxload = false;
+        $cacheBusterValue = null;
+        $pshareKey = null;
+        $authKey = null;
+        self::extractQueryFlags($queryParams, $ajaxload, $cacheBusterValue, $pshareKey, $authKey);
 
         $imgId = null;
-        $isDerivative = false;
-        $candidatePath = '';
-
+        $derivDirClean = trim($config->derivativeDir, '/') . '/';
         $getEntryRel = 'plugins/' . $config->pluginDirName . '/get.php';
 
         if ($relUriPath === $getEntryRel) {
             // Standalone PHP query mode: get.php?img_id=42&file=...
-            if (!isset($queryParams['file']) || !is_string($queryParams['file']) || $queryParams['file'] === '') {
+            if (!isset($queryParams['file']) || $queryParams['file'] === '') {
                 throw new HttpException(400, 'Missing file parameter');
             }
 
-            if (isset($queryParams['img_id'])) {
-                if (!is_string($queryParams['img_id']) || preg_match('/^[1-9]\d*$/', $queryParams['img_id']) !== 1) {
-                    throw new HttpException(400, 'Image id must be a positive integer');
-                }
-                $imgId = (int) $queryParams['img_id'];
-            } else {
+            if (!isset($queryParams['img_id'])) {
                 throw new HttpException(400, 'Missing image id');
             }
+            $imgId = self::parsePositiveIntId($queryParams['img_id'], 'Image id must be a positive integer');
 
-            $fileParam = $queryParams['file'];
-            while (str_starts_with($fileParam, './')) {
-                $fileParam = substr($fileParam, 2);
-            }
-            $fileParam = ltrim($fileParam, '/');
+            $fileParam = PathAndUrlPolicy::stripRelativePrefixes($queryParams['file'], false);
 
-            $innerQuery = '';
             if (preg_match('#^i(?:\.php)?(?:\?|/)(.*)$#s', $fileParam, $iMatch) === 1) {
                 $inner = $iMatch[1];
                 $sepPos = strcspn($inner, '?&');
                 if ($sepPos < strlen($inner)) {
                     $innerQuery = substr($inner, $sepPos + 1);
                     $inner = substr($inner, 0, $sepPos);
-                }
-                if ($innerQuery !== '') {
-                    parse_str($innerQuery, $innerParams);
-                    $ajaxload = $ajaxload || (isset($innerParams['ajaxload']) && $innerParams['ajaxload'] === 'true');
-                    $cacheBuster = $cacheBuster || array_key_exists('b', $innerParams);
-                    if ($pshareKey === null && isset($innerParams['pshare']) && is_string($innerParams['pshare'])
-                        && preg_match('/^[a-zA-Z0-9]{30}$/', $innerParams['pshare']) === 1) {
-                        $pshareKey = $innerParams['pshare'];
+                    if ($innerQuery !== '') {
+                        self::extractQueryFlags(
+                            self::parseRawQuery($innerQuery),
+                            $ajaxload,
+                            $cacheBusterValue,
+                            $pshareKey,
+                            $authKey
+                        );
                     }
                 }
-                $decodedInner = rawurldecode($inner);
-                while (str_starts_with($decodedInner, './')) {
-                    $decodedInner = substr($decodedInner, 2);
-                }
-                $candidatePath = $config->derivativeDir . ltrim($decodedInner, '/');
+                $decodedInner = PathAndUrlPolicy::stripRelativePrefixes(rawurldecode($inner), false);
+                $candidatePath = $derivDirClean . $decodedInner;
                 $isDerivative = true;
             } else {
                 $qInnerPos = strpos($fileParam, '?');
@@ -121,56 +105,70 @@ final class RequestParser
                     $filePathPart = substr($fileParam, 0, $qInnerPos);
                     $innerQuery = substr($fileParam, $qInnerPos + 1);
                     if ($innerQuery !== '') {
-                        parse_str($innerQuery, $innerParams);
-                        $ajaxload = $ajaxload || (isset($innerParams['ajaxload']) && $innerParams['ajaxload'] === 'true');
-                        $cacheBuster = $cacheBuster || array_key_exists('b', $innerParams);
-                        if ($pshareKey === null && isset($innerParams['pshare']) && is_string($innerParams['pshare'])
-                            && preg_match('/^[a-zA-Z0-9]{30}$/', $innerParams['pshare']) === 1) {
-                            $pshareKey = $innerParams['pshare'];
-                        }
+                        self::extractQueryFlags(
+                            self::parseRawQuery($innerQuery),
+                            $ajaxload,
+                            $cacheBusterValue,
+                            $pshareKey,
+                            $authKey
+                        );
                     }
                 } else {
                     $filePathPart = $fileParam;
                 }
                 $candidatePath = rawurldecode($filePathPart);
-                $normalizedCandidate = self::stripLeadingDotSlash($candidatePath);
-                $derivPrefix = trim($config->derivativeDir, '/') . '/';
-                $isDerivative = str_starts_with($normalizedCandidate, $derivPrefix);
+                $collapsed = self::collapseSlashes(PathAndUrlPolicy::stripRelativePrefixes($candidatePath, false));
+                $isDerivative = str_starts_with($collapsed, $derivDirClean);
             }
         } else {
+            // Collapse multiple slashes in URI path before route matching (BUG-014).
+            $collapsedUri = self::collapseSlashes(ltrim($relUriPath, '/'));
+
             // Legacy v1.x prefix URLs: /<img_id>/<rest>
-            if (preg_match('#^([1-9]\d*)/(.+)$#s', $relUriPath, $prefixMatch) === 1) {
+            if (preg_match('#^([1-9]\d*)/(.+)$#s', $collapsedUri, $prefixMatch) === 1) {
                 $rest = $prefixMatch[2];
                 if (self::looksLikeMediaRoute($rest, $config)) {
-                    $imgId = (int) $prefixMatch[1];
-                    $relUriPath = $rest;
+                    $imgId = self::parsePositiveIntId($prefixMatch[1], 'Image id must be a positive integer');
+                    $collapsedUri = $rest;
                 }
             }
 
-            if ($relUriPath === 'i.php' || $relUriPath === 'i') {
+            if ($collapsedUri === 'i.php' || $collapsedUri === 'i') {
                 // Derivative query style: /i.php?/upload/...-me.jpg&ajaxload=true&b=123
-                if ($rawQuery === '') {
+                $normalizedQuery = str_replace('&amp;', '&', $rawQuery);
+                if ($normalizedQuery === '') {
                     throw new HttpException(400, 'Missing derivative path in i.php query');
                 }
-                $ampPos = strpos($rawQuery, '&');
-                $firstToken = $ampPos !== false ? substr($rawQuery, 0, $ampPos) : $rawQuery;
-                if ($firstToken === '' || str_contains($firstToken, '=')) {
+                $ampPos = strpos($normalizedQuery, '&');
+                $firstToken = $ampPos !== false ? substr($normalizedQuery, 0, $ampPos) : $normalizedQuery;
+                $decodedToken = rawurldecode($firstToken);
+                if ($firstToken === '' || !str_contains($decodedToken, '/')) {
                     throw new HttpException(400, 'Invalid derivative query format');
                 }
-                $decodedToken = rawurldecode($firstToken);
-                $candidatePath = $config->derivativeDir . ltrim(self::stripLeadingDotSlash($decodedToken), '/');
+                $eqPos = strpos($firstToken, '=');
+                $slashPos = strpos($decodedToken, '/');
+                if ($eqPos !== false && ($slashPos === false || $eqPos < $slashPos)) {
+                    throw new HttpException(400, 'Invalid derivative query format');
+                }
+                $strippedToken = self::collapseSlashes(PathAndUrlPolicy::stripRelativePrefixes($decodedToken, false));
+                $candidatePath = $derivDirClean . $strippedToken;
                 $isDerivative = true;
-            } elseif (preg_match('#^i(?:\.php)?/(.+)$#s', $relUriPath, $pathInfoMatch) === 1) {
+            } elseif (preg_match('#^i(?:\.php)?/(.+)$#s', $collapsedUri, $pathInfoMatch) === 1) {
                 // Clean PATH_INFO derivative style: /i.php/upload/...-me.jpg or /i/upload/...-me.jpg
                 $decodedSub = rawurldecode($pathInfoMatch[1]);
-                $candidatePath = $config->derivativeDir . ltrim(self::stripLeadingDotSlash($decodedSub), '/');
+                $strippedSub = self::collapseSlashes(PathAndUrlPolicy::stripRelativePrefixes($decodedSub, false));
+                $candidatePath = $derivDirClean . $strippedSub;
                 $isDerivative = true;
             } else {
-                $candidatePath = rawurldecode($relUriPath);
-                $derivPrefix = trim($config->derivativeDir, '/') . '/';
-                $normalizedCandidate = self::stripLeadingDotSlash($candidatePath);
-                $isDerivative = str_starts_with($normalizedCandidate, $derivPrefix);
+                $candidatePath = rawurldecode($collapsedUri);
+                $normalizedCandidate = self::collapseSlashes(PathAndUrlPolicy::stripRelativePrefixes($candidatePath, false));
+                $isDerivative = str_starts_with($normalizedCandidate, $derivDirClean);
             }
+        }
+
+        if (!$isDerivative) {
+            // Non-derivative requests must never enter ajaxload JSON mode (ISM-011).
+            $ajaxload = false;
         }
 
         $normalizedPath = self::sanitizeRelativePath($candidatePath, $config, $isDerivative);
@@ -180,15 +178,16 @@ final class RequestParser
             imgId: $imgId,
             isDerivativeRequest: $isDerivative,
             ajaxload: $ajaxload,
-            cacheBuster: $cacheBuster,
+            cacheBuster: $cacheBusterValue,
             pshareKey: $pshareKey,
+            method: $method,
+            cacheBusterValue: $cacheBusterValue,
+            authKey: $authKey,
         );
     }
 
     /**
      * Validates and normalizes a repository-relative path without relying on disk symlinks.
-     * Rejects control characters, backslashes, dot-only traversal segments (.., ...),
-     * private core folders, and unauthorized character sets while allowing filenames like photo..1.jpg.
      *
      * @throws HttpException
      */
@@ -198,11 +197,13 @@ final class RequestParser
             throw new HttpException(400, 'Invalid or non-UTF-8 path');
         }
 
-        if (preg_match('/[\x00-\x1F\x7F]/', $path) === 1 || str_contains($path, '\\')) {
+        if (preg_match('/[\x00-\x1F\x7F\x{0080}-\x{009F}\x{202A}-\x{202E}\x{2066}-\x{2069}]/u', $path) === 1
+            || str_contains($path, '\\')
+        ) {
             throw new HttpException(400, 'Path contains forbidden control characters or backslashes');
         }
 
-        $working = self::stripLeadingDotSlash($path);
+        $working = PathAndUrlPolicy::stripRelativePrefixes($path, false);
 
         if ($working === '' || str_ends_with($working, '/')) {
             throw new HttpException(400, 'Empty or directory-only path');
@@ -229,14 +230,17 @@ final class RequestParser
         }
 
         $lastSegment = $cleanSegments[count($cleanSegments) - 1];
-        if (!str_contains($lastSegment, '.') || str_ends_with($lastSegment, '.')) {
+        if (str_starts_with($lastSegment, '.') || !str_contains($lastSegment, '.') || str_ends_with($lastSegment, '.')) {
             throw new HttpException(400, 'Missing or empty file extension');
         }
 
         $joined = implode('/', $cleanSegments);
+        if (strlen($joined) > 255) {
+            throw new HttpException(400, 'Path exceeds maximum supported length');
+        }
 
         if ($isDerivative) {
-            $derivPrefix = trim($config->derivativeDir, '/') . '/';
+            $derivPrefix = $config->derivativeDir;
             if (!str_starts_with($joined, $derivPrefix)) {
                 throw new HttpException(400, 'Invalid derivative directory');
             }
@@ -249,12 +253,17 @@ final class RequestParser
                 throw new HttpException(400, 'Derivative source root is not allowed');
             }
         } else {
-            $rootSeg = $cleanSegments[0];
-            $allowedRoots = array_values(array_filter(
-                $config->getAllowedMediaRoots(false),
-                static fn (string $r): bool => $r !== explode('/', trim($config->dataLocation, '/'))[0]
-            ));
-            if (!in_array($rootSeg, $allowedRoots, true)) {
+            $allowedPrefixMatch = false;
+            foreach ($config->getDirectMediaPrefixes() as $prefix) {
+                if (str_starts_with($joined, $prefix)) {
+                    $allowedPrefixMatch = true;
+                    break;
+                }
+            }
+            if (!$allowedPrefixMatch) {
+                throw new HttpException(400, 'Media root is not allowed');
+            }
+            if (str_starts_with($joined . '/', $config->dataLocation) && !self::isUploadInsideDataLocation($config)) {
                 throw new HttpException(400, 'Media root is not allowed');
             }
         }
@@ -263,7 +272,7 @@ final class RequestParser
     }
 
     /**
-     * @param array<string, mixed> $server
+     * @param array<mixed> $server
      */
     public static function resolveBasePath(array $server, Config $config): string
     {
@@ -283,12 +292,128 @@ final class RequestParser
         return '/';
     }
 
-    private static function stripLeadingDotSlash(string $path): string
+    public static function isLegacyPrefixedPath(string $relPath, Config $config): bool
     {
-        while (str_starts_with($path, './')) {
-            $path = substr($path, 2);
+        if (preg_match('#^[1-9]\d*/(.+)$#s', $relPath, $m) !== 1) {
+            return false;
         }
-        return ltrim($path, '/');
+        return self::looksLikeMediaRoute($m[1], $config);
+    }
+
+    private static function stripBasePathPrefix(string $rawUriPath, string $basePath): string
+    {
+        $collapsed = self::collapseSlashes($rawUriPath);
+        if ($basePath === '/') {
+            return ltrim($collapsed, '/');
+        }
+
+        if (str_starts_with($collapsed, $basePath)) {
+            return substr($collapsed, strlen($basePath));
+        }
+
+        // Handle percent-encoded base paths (e.g. '/%7Ealice/piwigo/' vs '/~alice/piwigo/' — BUG-011).
+        $baseSegments = array_values(array_filter(explode('/', trim($basePath, '/')), static fn (string $s): bool => $s !== ''));
+        $uriSegments = explode('/', ltrim($collapsed, '/'));
+        if (count($uriSegments) < count($baseSegments)) {
+            throw new HttpException(400, 'Request URI outside configured base path');
+        }
+
+        foreach ($baseSegments as $idx => $expectedSeg) {
+            if (rawurldecode($uriSegments[$idx]) !== $expectedSeg) {
+                throw new HttpException(400, 'Request URI outside configured base path');
+            }
+        }
+
+        return implode('/', array_slice($uriSegments, count($baseSegments)));
+    }
+
+    /**
+     * Parses query string into key => rawurldecode(value) without mutating '+' into spaces
+     * and without double-decoding.
+     *
+     * @return array<string, string>
+     */
+    private static function parseRawQuery(string $rawQuery): array
+    {
+        $normalized = str_replace('&amp;', '&', $rawQuery);
+        if ($normalized === '') {
+            return [];
+        }
+
+        $out = [];
+        foreach (explode('&', $normalized) as $pair) {
+            if ($pair === '') {
+                continue;
+            }
+            $eqPos = strpos($pair, '=');
+            if ($eqPos === false) {
+                $key = rawurldecode($pair);
+                $out[$key] = '';
+                continue;
+            }
+            $key = rawurldecode(substr($pair, 0, $eqPos));
+            if ($key !== '') {
+                $out[$key] = rawurldecode(substr($pair, $eqPos + 1));
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * @param array<string, string> $params
+     */
+    private static function extractQueryFlags(
+        array $params,
+        bool &$ajaxload,
+        ?string &$cacheBusterValue,
+        ?string &$pshareKey,
+        ?string &$authKey,
+    ): void {
+        if (isset($params['ajaxload']) && $params['ajaxload'] === 'true') {
+            $ajaxload = true;
+        }
+        if (array_key_exists('b', $params)) {
+            $rawB = $params['b'];
+            $cacheBusterValue = preg_match('/^[a-zA-Z0-9._-]{1,32}$/', $rawB) === 1 ? $rawB : '1';
+        }
+        if ($pshareKey === null
+            && isset($params['pshare'])
+            && preg_match(self::PSHARE_KEY_REGEX, $params['pshare']) === 1
+        ) {
+            $pshareKey = $params['pshare'];
+        }
+        if ($authKey === null
+            && isset($params['auth'])
+            && preg_match(self::AUTH_KEY_REGEX, $params['auth']) === 1
+        ) {
+            $authKey = $params['auth'];
+        }
+    }
+
+    /**
+     * @throws HttpException
+     */
+    private static function parsePositiveIntId(string $raw, string $errorMessage): int
+    {
+        if (preg_match('/^[1-9]\d*$/', $raw) !== 1) {
+            throw new HttpException(400, $errorMessage);
+        }
+        $validated = filter_var($raw, FILTER_VALIDATE_INT, [
+            'options' => [
+                'min_range' => 1,
+                'max_range' => 4294967295,
+            ],
+        ]);
+        if ($validated === false) {
+            throw new HttpException(400, $errorMessage);
+        }
+        return (int) $validated;
+    }
+
+    private static function collapseSlashes(string $path): string
+    {
+        return (string) (preg_replace('#/+#', '/', $path) ?? $path);
     }
 
     private static function looksLikeMediaRoute(string $rest, Config $config): bool
@@ -297,7 +422,7 @@ final class RequestParser
             || $rest === 'i.php'
             || str_starts_with($rest, 'i.php/')
             || str_starts_with($rest, 'i/')
-            || str_starts_with($rest, 'i?')
+            || str_starts_with($rest, $config->derivativeDir)
             || str_starts_with($rest, $config->dataLocation)
         ) {
             return true;
@@ -312,13 +437,21 @@ final class RequestParser
         return false;
     }
 
+    private static function isUploadInsideDataLocation(Config $config): bool
+    {
+        if ($config->uploadDir === null) {
+            return false;
+        }
+        $normUpload = trim(PathAndUrlPolicy::stripRelativePrefixes($config->uploadDir, true), '/') . '/';
+        return str_starts_with($normUpload, $config->dataLocation);
+    }
+
     /**
      * @throws HttpException
      */
     private static function assertValidSegmentChars(string $segment, Config $config): void
     {
         if ($config->allowSpecialChars) {
-            // Already validated UTF-8, no control chars, no \, no /, not dot-only.
             return;
         }
 

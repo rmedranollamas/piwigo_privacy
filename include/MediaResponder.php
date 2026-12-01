@@ -6,69 +6,94 @@ namespace PiwigoPrivacy;
 /**
  * Emits hardened HTTP headers and serves authorized media either via
  * zero-copy Nginx internal redirect (X-Accel-Redirect) or standalone
- * HTTP/1.1–HTTP/3 PHP streaming (RFC 9110 Byte-Ranges, ETag, 304, HEAD).
+ * HTTP/1.1-HTTP/3 PHP streaming (RFC 9110 Byte-Ranges, ETag, 304, HEAD).
  */
 final class MediaResponder
 {
-    private const SANDBOXED_EXTS = ['svg', 'svgz', 'pdf', 'html', 'htm', 'xml'];
+    /** Active content types forced to Content-Disposition: attachment to block script execution. */
+    private const ACTIVE_ATTACHMENT_EXTS = [
+        'svg', 'svgz', 'html', 'htm', 'xhtml', 'xht', 'shtml', 'xml', 'xsl', 'xslt', 'mathml', 'rdf', 'mht', 'mhtml', 'swf',
+    ];
+
+    /** Active content types + PDF receiving a restrictive sandbox CSP. */
+    private const SANDBOXED_EXTS = [
+        'svg', 'svgz', 'html', 'htm', 'xhtml', 'xht', 'shtml', 'xml', 'xsl', 'xslt', 'mathml', 'rdf', 'mht', 'mhtml', 'swf', 'pdf',
+    ];
 
     /** @var array<string, string> */
     private const MIME_MAP = [
         // Images (modern 2026 formats included)
-        'jpg'  => 'image/jpeg',
-        'jpeg' => 'image/jpeg',
-        'jpe'  => 'image/jpeg',
-        'png'  => 'image/png',
-        'gif'  => 'image/gif',
-        'webp' => 'image/webp',
-        'avif' => 'image/avif',
-        'jxl'  => 'image/jxl',
-        'heic' => 'image/heic',
-        'heif' => 'image/heif',
-        'svg'  => 'image/svg+xml',
-        'svgz' => 'image/svg+xml',
-        'tif'  => 'image/tiff',
-        'tiff' => 'image/tiff',
-        'bmp'  => 'image/bmp',
-        'ico'  => 'image/x-icon',
+        'jpg'    => 'image/jpeg',
+        'jpeg'   => 'image/jpeg',
+        'jpe'    => 'image/jpeg',
+        'png'    => 'image/png',
+        'gif'    => 'image/gif',
+        'webp'   => 'image/webp',
+        'avif'   => 'image/avif',
+        'jxl'    => 'image/jxl',
+        'heic'   => 'image/heic',
+        'heif'   => 'image/heif',
+        'svg'    => 'image/svg+xml',
+        'svgz'   => 'image/svg+xml',
+        'tif'    => 'image/tiff',
+        'tiff'   => 'image/tiff',
+        'bmp'    => 'image/bmp',
+        'ico'    => 'image/x-icon',
+        'dng'    => 'image/x-adobe-dng',
+        'psd'    => 'image/vnd.adobe.photoshop',
+        'eps'    => 'application/postscript',
+        'ai'     => 'application/postscript',
         // Video (standards-compliant IANA media types)
-        'mp4'  => 'video/mp4',
-        'm4v'  => 'video/x-m4v',
-        'mov'  => 'video/quicktime',
-        'mkv'  => 'video/x-matroska',
-        'webm' => 'video/webm',
-        'webmv' => 'video/webm',
-        'ogv'  => 'video/ogg',
-        'avi'  => 'video/x-msvideo',
-        'wmv'  => 'video/x-ms-wmv',
-        'mpg'  => 'video/mpeg',
-        'mpeg' => 'video/mpeg',
-        'flv'  => 'video/x-flv',
-        '3gp'  => 'video/3gpp',
-        'gp3'  => 'video/3gpp',
-        'gp4'  => 'video/3gpp',
+        'mp4'    => 'video/mp4',
+        'm4v'    => 'video/x-m4v',
+        'mov'    => 'video/quicktime',
+        'mkv'    => 'video/x-matroska',
+        'webm'   => 'video/webm',
+        'webmv'  => 'video/webm',
+        'ogv'    => 'video/ogg',
+        'avi'    => 'video/x-msvideo',
+        'wmv'    => 'video/x-ms-wmv',
+        'mpg'    => 'video/mpeg',
+        'mpeg'   => 'video/mpeg',
+        'flv'    => 'video/x-flv',
+        '3gp'    => 'video/3gpp',
+        'gp3'    => 'video/3gpp',
+        'gp4'    => 'video/3gpp',
         // Audio
-        'mp3'  => 'audio/mpeg',
-        'm4a'  => 'audio/mp4',
-        'flac' => 'audio/flac',
-        'wav'  => 'audio/wav',
-        'ogg'  => 'audio/ogg',
-        'opus' => 'audio/ogg',
-        'aac'  => 'audio/aac',
-        // Documents & archives
-        'pdf'  => 'application/pdf',
-        'txt'  => 'text/plain; charset=utf-8',
-        'xml'  => 'application/xml',
-        'html' => 'text/html; charset=utf-8',
-        'htm'  => 'text/html; charset=utf-8',
-        'zip'  => 'application/zip',
+        'mp3'    => 'audio/mpeg',
+        'm4a'    => 'audio/mp4',
+        'flac'   => 'audio/flac',
+        'wav'    => 'audio/wav',
+        'ogg'    => 'audio/ogg',
+        'opus'   => 'audio/ogg',
+        'aac'    => 'audio/aac',
+        // Subtitles, documents & archives
+        'vtt'    => 'text/vtt; charset=utf-8',
+        'srt'    => 'text/plain; charset=utf-8',
+        'pdf'    => 'application/pdf',
+        'txt'    => 'text/plain; charset=utf-8',
+        'csv'    => 'text/csv; charset=utf-8',
+        'xml'    => 'application/xml',
+        'xsl'    => 'application/xml',
+        'xslt'   => 'application/xml',
+        'rdf'    => 'application/rdf+xml',
+        'mathml' => 'application/mathml+xml',
+        'html'   => 'text/html; charset=utf-8',
+        'htm'    => 'text/html; charset=utf-8',
+        'shtml'  => 'text/html; charset=utf-8',
+        'xhtml'  => 'application/xhtml+xml',
+        'xht'    => 'application/xhtml+xml',
+        'mht'    => 'multipart/related',
+        'mhtml'  => 'multipart/related',
+        'swf'    => 'application/x-shockwave-flash',
+        'zip'    => 'application/zip',
     ];
 
-    /** @var string[] */
-    private const RANGE_EXTS = [
-        'mp4', 'm4v', 'mov', 'mkv', 'webm', 'webmv', 'ogv', 'avi', 'wmv', 'mpg', 'mpeg', 'flv', '3gp', 'gp3', 'gp4',
-        'mp3', 'm4a', 'flac', 'wav', 'ogg', 'opus', 'aac',
-        'pdf',
+    private const HTTP_DATE_FORMATS = [
+        'D, d M Y H:i:s \G\M\T', // RFC 9110 IMF-fixdate
+        'l, d-M-y H:i:s \G\M\T', // obsolete RFC 850
+        'D M j H:i:s Y',         // ANSI C asctime()
+        'D M  j H:i:s Y',        // ANSI C single-digit padded day
     ];
 
     /** @var callable(int): void */
@@ -102,7 +127,7 @@ final class MediaResponder
     /**
      * Serves an authorized local file via X-Accel-Redirect (Nginx mode) or streaming PHP.
      *
-     * @param array<string, mixed> $server
+     * @param array<mixed> $server
      * @param string[]|null $allowedExtensions Override allowed extension list (e.g. format_ext for KIND_FORMAT)
      * @throws HttpException
      */
@@ -113,32 +138,56 @@ final class MediaResponder
         array $server,
         bool $cacheBuster = false,
         ?array $allowedExtensions = null,
+        ?string $downloadFilename = null,
+        bool $forceAttachment = false,
+        ?string $methodOverride = null,
     ): void {
-        $ext = strtolower(pathinfo($relPath, PATHINFO_EXTENSION));
+        self::drainOutputBuffers();
+
+        $ext = PathAndUrlPolicy::extension($relPath);
         $allowedExts = $allowedExtensions ?? $config->fileExt;
         if ($ext === '' || !in_array($ext, $allowedExts, true)) {
             throw new HttpException(403, 'File extension is not allowed');
         }
 
-        $fullPath = self::resolveDiskPath($rootPath, $relPath);
+        $candidateFullPath = PathAndUrlPolicy::joinRoot($rootPath, $relPath);
+        $allowedRoots = $config->getAllowedRealBaseDirs(
+            $rootPath,
+            includeDerivativeDir: true,
+            includeThemesAndPlugins: false
+        );
+        $realFullPath = PathAndUrlPolicy::assertRealFileContained($candidateFullPath, $allowedRoots);
         $mime = self::guessMimeType($ext, $config);
 
-        if ($config->mode === Config::MODE_NGINX && $config->redirectHeader !== null) {
-            if (!@is_file($fullPath) || !@is_readable($fullPath)) {
-                throw new HttpException(404, 'Media file not found');
-            }
+        $isOutOfRootUpload = str_starts_with($relPath, '../');
+        $useNginxAccel = ($config->mode === Config::MODE_NGINX)
+            && $config->redirectHeader !== null
+            && (!$isOutOfRootUpload || $config->externalUploadPrefix !== null);
+
+        if ($useNginxAccel) {
+            $redirectPrefix = ($isOutOfRootUpload && $config->externalUploadPrefix !== null)
+                ? $config->externalUploadPrefix
+                : $config->internalPrefix;
+            $redirectRel = $isOutOfRootUpload
+                ? PathAndUrlPolicy::stripRelativePrefixes($relPath, true)
+                : $relPath;
+            $internalUri = self::buildInternalRedirectPath($redirectRel, $redirectPrefix);
+
+            $this->clearSessionCacheArtifacts();
             $this->emitSecurityAndCacheHeaders($config, $ext, $cacheBuster);
             ($this->headerEmitter)('Content-Type: ' . $mime);
-            if (in_array($ext, ['svg', 'svgz', 'html', 'htm', 'xml'], true)) {
-                $safeName = preg_replace('/[^\x20-\x7E]/', '_', str_replace(['"', '\\', "\r", "\n"], '_', basename($relPath)));
-                ($this->headerEmitter)('Content-Disposition: attachment; filename="' . $safeName . '"');
+            if ($ext === 'svgz') {
+                ($this->headerEmitter)('Content-Encoding: gzip');
             }
-            $internalUri = self::buildInternalRedirectPath($relPath, $config->internalPrefix);
+            $disposition = self::buildContentDisposition($downloadFilename ?? basename($relPath), $ext, $forceAttachment);
+            if ($disposition !== null) {
+                ($this->headerEmitter)('Content-Disposition: ' . $disposition);
+            }
             ($this->headerEmitter)($config->redirectHeader . ': ' . $internalUri);
             return;
         }
 
-        $fp = @fopen($fullPath, 'rb');
+        $fp = @fopen($realFullPath, 'rb');
         if ($fp === false) {
             throw new HttpException(404, 'Media file not found');
         }
@@ -151,9 +200,17 @@ final class MediaResponder
 
             $size = (int) $fstat['size'];
             $mtime = (int) $fstat['mtime'];
-            $lastModified = gmdate('D, d M Y H:i:s', $mtime) . ' GMT';
+            $lastModified = self::formatHttpDate($mtime);
             $etag = sprintf('"%x-%x"', $mtime, $size);
 
+            $method = strtoupper($methodOverride ?? (
+                isset($server['REQUEST_METHOD']) && is_string($server['REQUEST_METHOD'])
+                    ? $server['REQUEST_METHOD']
+                    : 'GET'
+            ));
+            $isHead = ($method === 'HEAD');
+
+            $this->clearSessionCacheArtifacts();
             $this->emitSecurityAndCacheHeaders($config, $ext, $cacheBuster);
             ($this->headerEmitter)('Last-Modified: ' . $lastModified);
             ($this->headerEmitter)('ETag: ' . $etag);
@@ -164,12 +221,22 @@ final class MediaResponder
             }
 
             ($this->headerEmitter)('Content-Type: ' . $mime);
+            if ($ext === 'svgz') {
+                ($this->headerEmitter)('Content-Encoding: gzip');
+            }
+            $disposition = self::buildContentDisposition($downloadFilename ?? basename($relPath), $ext, $forceAttachment);
+            if ($disposition !== null) {
+                ($this->headerEmitter)('Content-Disposition: ' . $disposition);
+            }
+            ($this->headerEmitter)('X-Accel-Buffering: no');
 
-            $rangeSupported = in_array($ext, self::RANGE_EXTS, true);
-            $method = strtoupper(isset($server['REQUEST_METHOD']) && is_string($server['REQUEST_METHOD'])
-                ? $server['REQUEST_METHOD']
-                : 'GET');
-            $isHead = ($method === 'HEAD');
+            $baseMime = strtolower(trim(explode(';', $mime)[0]));
+            $rangeSupported = ($ext !== 'svgz') && (
+                str_starts_with($baseMime, 'video/')
+                || str_starts_with($baseMime, 'audio/')
+                || $baseMime === 'application/pdf'
+                || $baseMime === 'text/vtt'
+            );
 
             if ($rangeSupported) {
                 ($this->headerEmitter)('Accept-Ranges: bytes');
@@ -179,28 +246,36 @@ final class MediaResponder
                 ? trim($server['HTTP_RANGE'])
                 : '';
 
-            if ($rangeSupported && $rangeHeader !== '' && $this->ifRangeMatches($server, $etag, $mtime)) {
+            if ($rangeSupported
+                && $method === 'GET'
+                && $rangeHeader !== ''
+                && $this->ifRangeMatches($server, $etag, $mtime, $lastModified)
+            ) {
                 $parsedRange = self::parseRangeHeader($rangeHeader, $size);
                 if ($parsedRange['status'] === 416) {
+                    ($this->headerEmitter)('Cache-Control: private, no-store, no-cache, must-revalidate');
                     ($this->statusEmitter)(416);
                     ($this->headerEmitter)('Content-Range: bytes */' . $size);
+                    ($this->headerEmitter)('Content-Length: 0');
                     return;
                 }
 
-                $start = $parsedRange['start'];
-                $end = $parsedRange['end'];
-                $length = $end - $start + 1;
+                if ($parsedRange['status'] === 206) {
+                    $start = $parsedRange['start'];
+                    $end = $parsedRange['end'];
+                    $length = $end - $start + 1;
 
-                ($this->statusEmitter)(206);
-                ($this->headerEmitter)("Content-Range: bytes {$start}-{$end}/{$size}");
-                ($this->headerEmitter)("Content-Length: {$length}");
+                    if ($start > 0 && @fseek($fp, $start) !== 0) {
+                        throw new HttpException(500, 'Could not seek media file');
+                    }
 
-                if ($isHead) {
+                    ($this->statusEmitter)(206);
+                    ($this->headerEmitter)("Content-Range: bytes {$start}-{$end}/{$size}");
+                    ($this->headerEmitter)("Content-Length: {$length}");
+
+                    $this->streamHandle($fp, $length);
                     return;
                 }
-
-                $this->streamHandle($fp, $start, $length);
-                return;
             }
 
             ($this->statusEmitter)(200);
@@ -210,7 +285,7 @@ final class MediaResponder
                 return;
             }
 
-            $this->streamHandle($fp, 0, $size);
+            $this->streamHandle($fp, $size);
         } finally {
             @fclose($fp);
         }
@@ -219,78 +294,91 @@ final class MediaResponder
     /**
      * Responds to thumbnails.loader.js (?ajaxload=true) JSON requests.
      */
-    public function sendAjaxDerivativeJson(string $derivativeUrl): void
+    public function sendAjaxDerivativeJson(string $derivativeUrl, string $method = 'GET'): void
     {
+        self::drainOutputBuffers();
+        $this->clearSessionCacheArtifacts();
+
         ($this->statusEmitter)(200);
         ($this->headerEmitter)('Cache-Control: private, no-store, no-cache, must-revalidate');
         ($this->headerEmitter)('Vary: Cookie, X-PIWIGO-API');
         ($this->headerEmitter)('X-Content-Type-Options: nosniff');
         ($this->headerEmitter)('Content-Type: application/json; charset=utf-8');
         $payload = json_encode(['url' => $derivativeUrl], JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
-        ($this->bodyEmitter)($payload);
+        ($this->headerEmitter)('Content-Length: ' . strlen($payload));
+        if (strtoupper($method) !== 'HEAD') {
+            ($this->bodyEmitter)($payload);
+        }
     }
 
     /**
      * Handles unauthorized or malformed access consistently without caching or redirect loops.
      */
-    public function sendError(HttpException $e, Config $config, string $absoluteRootUrl): void
-    {
+    public function sendError(
+        HttpException $e,
+        Config $config,
+        string $absoluteRootUrl,
+        string $method = 'GET',
+        ?string $currentUriPath = null,
+        bool $isAjaxLoad = false,
+    ): void {
+        self::drainOutputBuffers();
+        $this->clearSessionCacheArtifacts();
+
         ($this->headerEmitter)('Cache-Control: private, no-store, no-cache, must-revalidate');
         ($this->headerEmitter)('Vary: Cookie, X-PIWIGO-API');
         ($this->headerEmitter)('X-Content-Type-Options: nosniff');
 
-        if ($config->defaultRedirect && in_array($e->statusCode, [401, 403], true)) {
-            $target = $config->defaultImage;
-            if ($target === null) {
-                $target = rtrim($absoluteRootUrl, '/') . '/plugins/' . $config->pluginDirName . '/default.png';
-            } elseif (!preg_match('#^https?://#i', $target) && !str_starts_with($target, '/')) {
-                $target = rtrim($absoluteRootUrl, '/') . '/' . ltrim($target, '/');
-            }
+        $isHead = (strtoupper($method) === 'HEAD');
+        $code = $e->statusCode;
 
-            // Use 302 (never permanent 301) so logging in immediately restores real media.
-            ($this->statusEmitter)(302);
-            ($this->headerEmitter)('Location: ' . $target);
-            return;
+        if ($config->defaultRedirect && !$isAjaxLoad && in_array($code, [401, 403], true)) {
+            $target = $this->resolveSafeRedirectTarget($config, $absoluteRootUrl, $currentUriPath);
+            if ($target !== null) {
+                // Use 302 (never permanent 301) so logging in immediately restores real media.
+                ($this->statusEmitter)(302);
+                ($this->headerEmitter)('Location: ' . $target);
+                ($this->headerEmitter)('Content-Length: 0');
+                return;
+            }
         }
 
-        $code = $e->statusCode;
         ($this->statusEmitter)($code);
+        if ($code === 405) {
+            ($this->headerEmitter)('Allow: GET, HEAD');
+        }
         ($this->headerEmitter)('Content-Type: text/plain; charset=utf-8');
 
         if ($code === 401) {
             ($this->headerEmitter)('WWW-Authenticate: Piwigo realm="Piwigo"');
-            ($this->bodyEmitter)('Access Denied');
-            return;
+            $body = 'Access Denied';
+        } else {
+            $messages = [
+                400 => 'Bad Request',
+                403 => 'Forbidden',
+                404 => 'Not Found',
+                405 => 'Method Not Allowed',
+                422 => 'Unprocessable Content',
+                500 => 'Internal Server Error',
+                503 => 'Service Unavailable',
+            ];
+            $body = $messages[$code] ?? 'Error';
         }
 
-        $messages = [
-            400 => 'Bad Request',
-            403 => 'Forbidden',
-            404 => 'Not Found',
-            500 => 'Internal Server Error',
-        ];
-        ($this->bodyEmitter)($messages[$code] ?? 'Error');
+        ($this->headerEmitter)('Content-Length: ' . strlen($body));
+        if (!$isHead) {
+            ($this->bodyEmitter)($body);
+        }
     }
 
     /**
      * Builds a sanitized, segment-encoded internal URI with guaranteed single leading slash.
+     *
+     * @throws HttpException
      */
     public static function buildInternalRedirectPath(string $relPath, string $internalPrefix): string
     {
-        $cleanRel = $relPath;
-        if (str_starts_with($cleanRel, './')) {
-            $cleanRel = substr($cleanRel, 2);
-        } elseif (str_starts_with($cleanRel, '../')) {
-            $cleanRel = substr($cleanRel, 3);
-        }
-        $cleanRel = trim($cleanRel, '/');
-
-        $encodedSegments = array_map(
-            static fn (string $seg): string => rawurlencode($seg),
-            $cleanRel === '' ? [] : explode('/', $cleanRel)
-        );
-        $encodedPath = implode('/', $encodedSegments);
-
+        $encodedPath = PathAndUrlPolicy::encodePathSegments($relPath);
         $prefixTrimmed = trim($internalPrefix, '/');
         if ($prefixTrimmed === '') {
             return '/' . $encodedPath;
@@ -301,41 +389,49 @@ final class MediaResponder
     public static function guessMimeType(string $ext, Config $config): string
     {
         $ext = strtolower($ext);
+        if (isset($config->mimeTypesByExt[$ext])) {
+            $custom = $config->mimeTypesByExt[$ext];
+            if ($custom !== '' && preg_match('/[\x00-\x1F\x7F]/', $custom) !== 1) {
+                return $custom;
+            }
+        }
         if (isset(self::MIME_MAP[$ext])) {
             return self::MIME_MAP[$ext];
-        }
-        if (isset($config->mimeTypesByExt[$ext])) {
-            return $config->mimeTypesByExt[$ext];
         }
         return 'application/octet-stream';
     }
 
     /**
      * Parses a single RFC 9110 §14.1.2 byte-range spec against $size.
+     * Unknown range units, multi-range sets, or malformed syntax return 'ignore' (serve 200 OK);
+     * valid syntactically well-formed out-of-bounds byte ranges return status 416.
      *
-     * @return array{status: 206, start: int, end: int}|array{status: 416}
+     * @return array{status: 206, start: int, end: int}|array{status: 416}|array{status: 'ignore'}
      */
     public static function parseRangeHeader(string $rangeHeader, int $size): array
     {
-        if ($size <= 0 || str_contains($rangeHeader, ',')) {
-            return ['status' => 416];
+        $trimmed = trim($rangeHeader);
+        if ($trimmed === '' || str_contains($trimmed, ',')) {
+            return ['status' => 'ignore'];
         }
 
-        if (preg_match('/^bytes=(\d*)-(\d*)$/i', trim($rangeHeader), $matches) !== 1) {
-            return ['status' => 416];
+        if (preg_match('/^bytes=(\d*)-(\d*)$/i', $trimmed, $matches) !== 1) {
+            return ['status' => 'ignore'];
         }
 
         $startStr = $matches[1];
         $endStr = $matches[2];
-
         if ($startStr === '' && $endStr === '') {
-            return ['status' => 416];
+            return ['status' => 'ignore'];
         }
 
         if ($startStr === '') {
             // Suffix byte-range: bytes=-N
+            if (strlen($endStr) > 18) {
+                return ['status' => 'ignore'];
+            }
             $suffix = (int) $endStr;
-            if ($suffix <= 0) {
+            if ($suffix === 0 || $size <= 0) {
                 return ['status' => 416];
             }
             return [
@@ -345,8 +441,19 @@ final class MediaResponder
             ];
         }
 
+        if ($endStr !== '' && strlen($startStr) <= 18 && strlen($endStr) <= 18) {
+            $startVal = (int) $startStr;
+            $endVal = (int) $endStr;
+            if ($startVal > $endVal) {
+                return ['status' => 'ignore'];
+            }
+        }
+
+        if (strlen($startStr) > 18) {
+            return ['status' => 416];
+        }
         $start = (int) $startStr;
-        if ($start >= $size) {
+        if ($size <= 0 || $start >= $size) {
             return ['status' => 416];
         }
 
@@ -359,9 +466,17 @@ final class MediaResponder
             ];
         }
 
+        if (strlen($endStr) > 18) {
+            return [
+                'status' => 206,
+                'start' => $start,
+                'end' => $size - 1,
+            ];
+        }
+
         $end = (int) $endStr;
         if ($start > $end) {
-            return ['status' => 416];
+            return ['status' => 'ignore'];
         }
 
         return [
@@ -369,6 +484,52 @@ final class MediaResponder
             'start' => $start,
             'end' => min($end, $size - 1),
         ];
+    }
+
+    public static function parseHttpDate(string $value): ?int
+    {
+        $trimmed = trim($value);
+        if ($trimmed === '') {
+            return null;
+        }
+
+        $utc = new \DateTimeZone('UTC');
+        foreach (self::HTTP_DATE_FORMATS as $fmt) {
+            $dt = \DateTimeImmutable::createFromFormat('!' . $fmt, $trimmed, $utc);
+            $errors = \DateTimeImmutable::getLastErrors();
+            $hasErrors = is_array($errors) && ($errors['warning_count'] > 0 || $errors['error_count'] > 0);
+            if ($dt instanceof \DateTimeImmutable && !$hasErrors) {
+                return $dt->getTimestamp();
+            }
+        }
+
+        return null;
+    }
+
+    private static function formatHttpDate(int $timestamp): string
+    {
+        return (new \DateTimeImmutable('@' . $timestamp))
+            ->setTimezone(new \DateTimeZone('UTC'))
+            ->format('D, d M Y H:i:s') . ' GMT';
+    }
+
+    private static function buildContentDisposition(string $filename, string $ext, bool $forceAttachment): ?string
+    {
+        if (!$forceAttachment && !in_array($ext, self::ACTIVE_ATTACHMENT_EXTS, true)) {
+            return null;
+        }
+
+        $base = basename($filename);
+        $clean = (string) preg_replace('/[\x00-\x1F\x7F"\\\\\/]/', '_', $base);
+        if ($clean === '' || $clean === '.' || $clean === '..') {
+            $clean = 'download' . ($ext !== '' ? '.' . $ext : '');
+        }
+        $ascii = (string) preg_replace('/[^\x20-\x7E]/', '_', $clean);
+        if ($ascii === '') {
+            $ascii = 'download';
+        }
+
+        return 'attachment; filename="' . $ascii . "\"; filename*=UTF-8''" . rawurlencode($clean);
     }
 
     private function emitSecurityAndCacheHeaders(Config $config, string $ext, bool $cacheBuster): void
@@ -385,15 +546,36 @@ final class MediaResponder
         }
     }
 
+    private function clearSessionCacheArtifacts(): void
+    {
+        if (!headers_sent()) {
+            @header_remove('Expires');
+            @header_remove('Pragma');
+        }
+    }
+
+    private static function drainOutputBuffers(): void
+    {
+        if (PHP_SAPI === 'cli') {
+            return;
+        }
+        while (($lvl = ob_get_level()) > 0) {
+            if (!@ob_end_clean() || ob_get_level() >= $lvl) {
+                break;
+            }
+        }
+    }
+
     /**
-     * @param array<string, mixed> $server
+     * @param array<mixed> $server
      */
     private function isNotModified(array $server, string $etag, int $mtime): bool
     {
-        $ifNoneMatch = isset($server['HTTP_IF_NONE_MATCH']) && is_string($server['HTTP_IF_NONE_MATCH'])
-            ? trim($server['HTTP_IF_NONE_MATCH'])
-            : '';
-        if ($ifNoneMatch !== '') {
+        if (array_key_exists('HTTP_IF_NONE_MATCH', $server)) {
+            $ifNoneMatch = is_string($server['HTTP_IF_NONE_MATCH']) ? trim($server['HTTP_IF_NONE_MATCH']) : '';
+            if ($ifNoneMatch === '') {
+                return false;
+            }
             if ($ifNoneMatch === '*') {
                 return true;
             }
@@ -411,8 +593,8 @@ final class MediaResponder
             ? trim($server['HTTP_IF_MODIFIED_SINCE'])
             : '';
         if ($ifModifiedSince !== '') {
-            $sinceTs = @strtotime($ifModifiedSince);
-            if ($sinceTs !== false && $sinceTs >= $mtime) {
+            $sinceTs = self::parseHttpDate($ifModifiedSince);
+            if ($sinceTs !== null && $sinceTs <= time() && $sinceTs >= $mtime) {
                 return true;
             }
         }
@@ -421,9 +603,9 @@ final class MediaResponder
     }
 
     /**
-     * @param array<string, mixed> $server
+     * @param array<mixed> $server
      */
-    private function ifRangeMatches(array $server, string $etag, int $mtime): bool
+    private function ifRangeMatches(array $server, string $etag, int $mtime, string $lastModified): bool
     {
         $ifRange = isset($server['HTTP_IF_RANGE']) && is_string($server['HTTP_IF_RANGE'])
             ? trim($server['HTTP_IF_RANGE'])
@@ -432,28 +614,83 @@ final class MediaResponder
             return true;
         }
 
-        if (str_starts_with($ifRange, '"') || str_starts_with($ifRange, 'W/')) {
+        if (str_starts_with($ifRange, '"')) {
             return $ifRange === $etag;
         }
+        if (str_starts_with($ifRange, 'W/')) {
+            // Weak ETags MUST NOT match in If-Range per RFC 9110 §13.1.5.
+            return false;
+        }
 
-        $sinceTs = @strtotime($ifRange);
-        return $sinceTs !== false && $sinceTs === $mtime;
+        // RFC 9110 §13.1.5 strong date comparison requires exact match and mtime strictly older than current second.
+        if ($mtime >= time()) {
+            return false;
+        }
+        $sinceTs = self::parseHttpDate($ifRange);
+        return $sinceTs !== null && $ifRange === $lastModified && $sinceTs === $mtime;
+    }
+
+    private function resolveSafeRedirectTarget(
+        Config $config,
+        string $absoluteRootUrl,
+        ?string $currentUriPath,
+    ): ?string {
+        $target = $config->defaultImage;
+        if ($target === null) {
+            $target = rtrim($absoluteRootUrl, '/') . '/plugins/' . $config->pluginDirName . '/default.png';
+        } else {
+            if (str_starts_with($target, '//') || preg_match('/[\x00-\x1F\x7F]/', $target) === 1) {
+                return null;
+            }
+            if (preg_match('/^[a-zA-Z][a-zA-Z0-9+.-]*:/', $target) === 1) {
+                if (preg_match('#^https?://#i', $target) !== 1) {
+                    return null;
+                }
+            } elseif (!str_starts_with($target, '/')) {
+                $target = rtrim($absoluteRootUrl, '/') . '/' . ltrim($target, '/');
+            }
+        }
+
+        $targetPath = parse_url($target, PHP_URL_PATH);
+        if (!is_string($targetPath) || $targetPath === '') {
+            return $target;
+        }
+
+        if ($currentUriPath !== null && $currentUriPath !== '' && $targetPath === $currentUriPath) {
+            return null;
+        }
+
+        // Never redirect into a protected direct-media path, i.php, or get.php (ISM-015).
+        $relFromBase = $targetPath;
+        $baseTrimmed = trim($config->basePath ?? '', '/');
+        if ($baseTrimmed !== '' && str_starts_with($relFromBase, '/' . $baseTrimmed . '/')) {
+            $relFromBase = substr($relFromBase, strlen('/' . $baseTrimmed));
+        }
+        $relCheck = ltrim($relFromBase, '/');
+
+        foreach ($config->getDirectMediaPrefixes() as $prefix) {
+            if (str_starts_with($relCheck, $prefix)) {
+                return null;
+            }
+        }
+        if (str_starts_with($relCheck, $config->derivativeDir)
+            || preg_match('#^i(?:\.php)?(?:/|$)#i', $relCheck) === 1
+            || preg_match('#^plugins/[^/]+/get\.php(?:/|$)#', $relCheck) === 1
+        ) {
+            return null;
+        }
+
+        return $target;
     }
 
     /**
      * @param resource $fp
      */
-    private function streamHandle($fp, int $start, int $length): void
+    private function streamHandle($fp, int $length): void
     {
         if (PHP_SAPI !== 'cli') {
-            while (ob_get_level() > 0) {
-                @ob_end_clean();
-            }
+            self::drainOutputBuffers();
             @set_time_limit(0);
-        }
-
-        if ($start > 0) {
-            fseek($fp, $start);
         }
 
         $remaining = $length;
@@ -464,7 +701,7 @@ final class MediaResponder
                 break;
             }
             $toRead = min($chunkSize, $remaining);
-            $data = fread($fp, $toRead);
+            $data = fread($fp, max(1, $toRead));
             if ($data === false || $data === '') {
                 break;
             }
@@ -474,15 +711,5 @@ final class MediaResponder
                 @flush();
             }
         }
-    }
-
-    private static function resolveDiskPath(string $rootPath, string $relPath): string
-    {
-        if (str_starts_with($relPath, './')) {
-            $relPath = substr($relPath, 2);
-        } else {
-            $relPath = ltrim($relPath, '/');
-        }
-        return rtrim($rootPath, '/') . '/' . $relPath;
     }
 }
