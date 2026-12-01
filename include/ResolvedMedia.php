@@ -9,6 +9,7 @@ namespace PiwigoPrivacy;
 final class ResolvedMedia
 {
     public const KIND_ORIGINAL = 'original';
+    public const KIND_STRIPPED_ORIGINAL = 'stripped_original';
     public const KIND_REPRESENTATIVE = 'representative';
     public const KIND_FORMAT = 'format';
     public const KIND_DERIVATIVE = 'derivative';
@@ -24,6 +25,93 @@ final class ResolvedMedia
         public readonly ?ParsedDerivative $parsedDerivative,
         public readonly bool $enabledHigh,
         public readonly bool $grantedViaPshare = false,
+        public readonly bool $grantedViaAuthKey = false,
     ) {
+    }
+
+    /**
+     * @param array<string, mixed> $elementInfo
+     */
+    public static function forOriginal(
+        string $serveRelPath,
+        array $elementInfo,
+        bool $enabledHigh,
+        bool $grantedViaPshare = false,
+        bool $grantedViaAuthKey = false,
+    ): self {
+        return new self(
+            self::KIND_ORIGINAL,
+            $serveRelPath,
+            $elementInfo,
+            null,
+            $enabledHigh,
+            $grantedViaPshare,
+            $grantedViaAuthKey,
+        );
+    }
+
+    /**
+     * @param array<string, mixed> $elementInfo
+     */
+    public static function forStrippedOriginal(
+        string $sourceRelPath,
+        string $strippedCacheRelPath,
+        array $elementInfo,
+        bool $enabledHigh,
+        bool $grantedViaPshare = false,
+        bool $grantedViaAuthKey = false,
+    ): self {
+        return new self(
+            self::KIND_STRIPPED_ORIGINAL,
+            $strippedCacheRelPath,
+            $elementInfo,
+            new ParsedDerivative(
+                postfix: 'stripped',
+                type: 'stripped',
+                params: new \DerivativeParams(\SizingParams::classic(1, 1)),
+                srcRelPath: $sourceRelPath,
+                derivativeRelPath: $strippedCacheRelPath,
+                ext: '.' . PathAndUrlPolicy::extension($sourceRelPath),
+                isRepresentativeSource: false,
+                isThemeOrPluginSource: false,
+            ),
+            $enabledHigh,
+            $grantedViaPshare,
+            $grantedViaAuthKey,
+        );
+    }
+
+    /**
+     * @param array<string, mixed> $elementInfo
+     */
+    public static function forGalleryDerivative(
+        ParsedDerivative $parsedDerivative,
+        array $elementInfo,
+        bool $enabledHigh,
+        bool $grantedViaPshare = false,
+        bool $grantedViaAuthKey = false,
+    ): self {
+        return new self(
+            self::KIND_DERIVATIVE,
+            $parsedDerivative->derivativeRelPath,
+            $elementInfo,
+            $parsedDerivative,
+            $enabledHigh,
+            $grantedViaPshare,
+            $grantedViaAuthKey,
+        );
+    }
+
+    public static function forThemeDerivative(
+        ParsedDerivative $parsedDerivative,
+        bool $enabledHigh = false,
+    ): self {
+        return new self(
+            self::KIND_DERIVATIVE_THEME,
+            $parsedDerivative->derivativeRelPath,
+            null,
+            $parsedDerivative,
+            $enabledHigh,
+        );
     }
 }

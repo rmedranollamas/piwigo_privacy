@@ -8,45 +8,7 @@ use PiwigoPrivacy\HttpException;
 use PiwigoPrivacy\MediaResponder;
 use Tester\Assert;
 
-final class FakeResponse
-{
-    public ?int $status = null;
-    /** @var string[] */
-    public array $headers = [];
-    public string $body = '';
-
-    public function createResponder(): MediaResponder
-    {
-        return new MediaResponder(
-            statusEmitter: function (int $c): void { $this->status = $c; },
-            headerEmitter: function (string $h): void { $this->headers[] = $h; },
-            bodyEmitter: function (string $b): void { $this->body .= $b; },
-        );
-    }
-
-    public function hasHeaderPrefix(string $prefix): bool
-    {
-        foreach ($this->headers as $h) {
-            if (stripos($h, $prefix) === 0) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    public function getHeader(string $name): ?string
-    {
-        $needle = strtolower($name) . ':';
-        foreach ($this->headers as $h) {
-            if (str_starts_with(strtolower($h), $needle)) {
-                return trim(substr($h, strlen($needle)));
-            }
-        }
-        return null;
-    }
-}
-
-$root = sys_get_temp_dir() . '/pwg_priv_mr_' . bin2hex(random_bytes(4));
+$root = create_test_temp_dir('pwg_priv_mr_');
 mkdir($root . '/upload/2026/a+b', 0755, true);
 $videoPath = $root . '/upload/2026/a+b/clip #1.mp4';
 $svgPath = $root . '/upload/2026/vector.svg';
@@ -55,16 +17,6 @@ file_put_contents($videoPath, '0123456789ABCDEFGHIJ'); // 20 bytes
 file_put_contents($svgPath, '<svg/>');
 file_put_contents($webpPath, 'RIFF....WEBP');
 touch($videoPath, 1700000100);
-
-register_shutdown_function(static function () use ($root, $videoPath, $svgPath, $webpPath): void {
-    @unlink($videoPath);
-    @unlink($svgPath);
-    @unlink($webpPath);
-    @rmdir($root . '/upload/2026/a+b');
-    @rmdir($root . '/upload/2026');
-    @rmdir($root . '/upload');
-    @rmdir($root);
-});
 
 // 1. Nginx X-Accel-Redirect: single slash, encoded segments, NO Content-Type override, private headers!
 $nginxCfg = Config::fromPiwigoConf([
@@ -146,8 +98,8 @@ Assert::same('bytes */20', $r416->getHeader('Content-Range'));
 
 $rMulti = new FakeResponse();
 $rMulti->createResponder()->serveFile('./upload/2026/a+b/clip #1.mp4', $root . '/', $phpCfg, ['HTTP_RANGE' => 'bytes=0-1, 4-5']);
-Assert::same(416, $rMulti->status);
-Assert::same('bytes */20', $rMulti->getHeader('Content-Range'));
+Assert::same(200, $rMulti->status);
+Assert::same('0123456789ABCDEFGHIJ', $rMulti->body);
 
 // 9. Error semantics: 302 (never 301!) root-anchored redirect; 401 vs 403!
 $redirCfg = Config::fromPiwigoConf(['piwigo_privacy_default_redirect' => true]);
@@ -206,3 +158,179 @@ $rFmt->createResponder()->serveFile(
 );
 Assert::same(200, $rFmt->status);
 Assert::same('RAW_DNG_BYTES', $rFmt->body);
+
+// 12. Disallowed extension throws 403
+Assert::exception(
+    static fn () => (new FakeResponse())->createResponder()->serveFile('./upload/2026/vector.svg', $root . '/', $phpCfg, [], false, ['jpg']),
+    HttpException::class,
+    '%a?%not allowed%a?%',
+    403
+);
+
+// 13. DEP-003: ../upload serves via PHP stream by default in MODE_NGINX, or X-Accel-Redirect when externalUploadPrefix is set
+$extUpRoot = create_test_temp_dir('pwg_priv_extup_');
+mkdir($extUpRoot . '/piwigo/upload', 0755, true);
+mkdir($extUpRoot . '/piwigo/galleries', 0755, true);
+mkdir($extUpRoot . '/upload/2026', 0755, true);
+file_put_contents($extUpRoot . '/upload/2026/out.webp', 'OUT_WEBP');
+
+$nginxParentDefault = Config::fromPiwigoConf([
+    'piwigo_privacy_redirect_header' => 'X-Accel-Redirect',
+    'upload_dir' => '../upload',
+    'file_ext' => ['webp'],
+]);
+$rOutStream = new FakeResponse();
+$rOutStream->createResponder()->serveFile('../upload/2026/out.webp', $extUpRoot . '/piwigo/', $nginxParentDefault, []);
+Assert::null($rOutStream->getHeader('X-Accel-Redirect'));
+Assert::same('OUT_WEBP', $rOutStream->body);
+
+$nginxParentExt = Config::fromPiwigoConf([
+    'piwigo_privacy_redirect_header' => 'X-Accel-Redirect',
+    'piwigo_privacy_external_upload_prefix' => '/_pwg_ext/',
+    'upload_dir' => '../upload',
+    'file_ext' => ['webp'],
+]);
+$rOutAccel = new FakeResponse();
+$rOutAccel->createResponder()->serveFile('../upload/2026/out.webp', $extUpRoot . '/piwigo/', $nginxParentExt, []);
+Assert::same('/_pwg_ext/upload/2026/out.webp', $rOutAccel->getHeader('X-Accel-Redirect'));
+
+// 14. .svgz Content-Encoding: gzip + UTF-8 Content-Disposition + buildInternalRedirectPath('/') + custom/fallback MIME
+$svgzPath = $root . '/upload/2026/icon.svgz';
+file_put_contents($svgzPath, gzencode('<svg/>'));
+$svgzCfg = Config::fromPiwigoConf([
+    'piwigo_privacy_redirect_header' => 'X-Accel-Redirect',
+    'file_ext' => ['svgz', 'bin'],
+    'mime_types_for_ext' => ['svgz' => 'image/svg+xml'],
+]);
+$rSvgz = new FakeResponse();
+$rSvgz->createResponder()->serveFile('./upload/2026/icon.svgz', $root . '/', $svgzCfg, [], false, null, 'icône "1".svgz', true);
+Assert::same('gzip', $rSvgz->getHeader('Content-Encoding'));
+Assert::contains("filename*=UTF-8''ic%C3%B4ne%20_1_.svgz", (string) $rSvgz->getHeader('Content-Disposition'));
+Assert::same('/upload/a.jpg', MediaResponder::buildInternalRedirectPath('./upload/a.jpg', '/'));
+Assert::same('application/octet-stream', MediaResponder::guessMimeType('bin', $svgzCfg));
+
+// 15. RFC 9110 parseRangeHeader, If-Modified-Since, and If-Range matrix
+Assert::same(['status' => 'ignore'], MediaResponder::parseRangeHeader('items=0-5', 20));
+Assert::same(['status' => 'ignore'], MediaResponder::parseRangeHeader('bytes=-', 20));
+Assert::same(['status' => 'ignore'], MediaResponder::parseRangeHeader('bytes=15-5', 20));
+Assert::same(['status' => 416], MediaResponder::parseRangeHeader('bytes=-0', 20));
+Assert::same(['status' => 416], MediaResponder::parseRangeHeader('bytes=9999999999999999999-', 20));
+Assert::same(['status' => 206, 'start' => 10, 'end' => 19], MediaResponder::parseRangeHeader('bytes=10-', 20));
+Assert::same(['status' => 206, 'start' => 5, 'end' => 19], MediaResponder::parseRangeHeader('bytes=5-9999999999999999999', 20));
+Assert::null(MediaResponder::parseHttpDate(''));
+Assert::null(MediaResponder::parseHttpDate('not-a-date'));
+Assert::notNull(MediaResponder::parseHttpDate('Sunday, 06-Nov-94 08:49:37 GMT'));
+Assert::notNull(MediaResponder::parseHttpDate('Sun Nov  6 08:49:37 1994'));
+
+$lastMod = (string) $r200->getHeader('Last-Modified');
+$rIms304 = new FakeResponse();
+$rIms304->createResponder()->serveFile('./upload/2026/a+b/clip #1.mp4', $root . '/', $phpCfg, ['HTTP_IF_MODIFIED_SINCE' => $lastMod]);
+Assert::same(304, $rIms304->status);
+
+// If-None-Match takes precedence over If-Modified-Since per RFC 9110 §13.1.2
+$rInmMiss = new FakeResponse();
+$rInmMiss->createResponder()->serveFile('./upload/2026/a+b/clip #1.mp4', $root . '/', $phpCfg, [
+    'HTTP_IF_NONE_MATCH' => '"mismatch"',
+    'HTTP_IF_MODIFIED_SINCE' => $lastMod,
+]);
+Assert::same(200, $rInmMiss->status);
+
+$rInmWildcard = new FakeResponse();
+$rInmWildcard->createResponder()->serveFile('./upload/2026/a+b/clip #1.mp4', $root . '/', $phpCfg, ['HTTP_IF_NONE_MATCH' => '*']);
+Assert::same(304, $rInmWildcard->status);
+
+// If-Range: matching ETag -> 206, weak ETag -> 200, matching HTTP-date -> 206, mismatched HTTP-date -> 200
+$rIrOk = new FakeResponse();
+$rIrOk->createResponder()->serveFile('./upload/2026/a+b/clip #1.mp4', $root . '/', $phpCfg, [
+    'HTTP_RANGE' => 'bytes=0-3',
+    'HTTP_IF_RANGE' => (string) $etag,
+]);
+Assert::same(206, $rIrOk->status);
+Assert::same('0123', $rIrOk->body);
+
+$rIrWeak = new FakeResponse();
+$rIrWeak->createResponder()->serveFile('./upload/2026/a+b/clip #1.mp4', $root . '/', $phpCfg, [
+    'HTTP_RANGE' => 'bytes=0-3',
+    'HTTP_IF_RANGE' => 'W/' . $etag,
+]);
+Assert::same(200, $rIrWeak->status);
+
+$rIrDateOk = new FakeResponse();
+$rIrDateOk->createResponder()->serveFile('./upload/2026/a+b/clip #1.mp4', $root . '/', $phpCfg, [
+    'HTTP_RANGE' => 'bytes=0-3',
+    'HTTP_IF_RANGE' => $lastMod,
+]);
+Assert::same(206, $rIrDateOk->status);
+
+$rIrDateMiss = new FakeResponse();
+$rIrDateMiss->createResponder()->serveFile('./upload/2026/a+b/clip #1.mp4', $root . '/', $phpCfg, [
+    'HTTP_RANGE' => 'bytes=0-3',
+    'HTTP_IF_RANGE' => 'Sun, 06 Nov 1994 08:49:37 GMT',
+]);
+Assert::same(200, $rIrDateMiss->status);
+
+// 16. SEC-005 & ISM-015: sendError blocks //evil, javascript:, protected media loops, self-loops, and ajaxload redirects
+foreach ([
+    '//evil.example.com/trap.png',
+    'javascript:alert(1)',
+    '/upload/2026/protected.jpg',
+    '/i.php?/upload/2026/protected-me.jpg',
+    '/plugins/piwigo_privacy/get.php?img_id=1&file=upload/a.jpg',
+] as $unsafeTarget) {
+    $uCfg = Config::fromPiwigoConf([
+        'piwigo_privacy_default_redirect' => true,
+        'piwigo_privacy_default_image' => $unsafeTarget,
+    ]);
+    $rNoRedir = new FakeResponse();
+    $rNoRedir->createResponder()->sendError(new HttpException(403, 'Forbidden'), $uCfg, '/');
+    Assert::same(403, $rNoRedir->status);
+    Assert::null($rNoRedir->getHeader('Location'));
+}
+
+$relTargetCfg = Config::fromPiwigoConf([
+    'piwigo_privacy_default_redirect' => true,
+    'piwigo_privacy_default_image' => 'themes/default/denied.png',
+    'piwigo_privacy_base_path' => '/piwigo/',
+]);
+$rSafeRel = new FakeResponse();
+$rSafeRel->createResponder()->sendError(new HttpException(403, 'Forbidden'), $relTargetCfg, '/piwigo/', 'GET', '/piwigo/upload/x.jpg', false);
+Assert::same(302, $rSafeRel->status);
+Assert::same('/piwigo/themes/default/denied.png', $rSafeRel->getHeader('Location'));
+
+// Self-loop and ajaxload suppress 302 redirect
+$rSelfLoop = new FakeResponse();
+$rSelfLoop->createResponder()->sendError(new HttpException(403, 'Forbidden'), $relTargetCfg, '/piwigo/', 'GET', '/piwigo/themes/default/denied.png', false);
+Assert::same(403, $rSelfLoop->status);
+
+$rAjaxErr = new FakeResponse();
+$rAjaxErr->createResponder()->sendError(new HttpException(403, 'Forbidden'), $relTargetCfg, '/piwigo/', 'HEAD', '/piwigo/i.php', true);
+Assert::same(403, $rAjaxErr->status);
+Assert::same('', $rAjaxErr->body);
+
+// 17. Remaining edge cases: 19-digit suffix range, empty If-None-Match, fresh-second If-Range, dot filename disposition, host-only external redirect
+Assert::same(['status' => 'ignore'], MediaResponder::parseRangeHeader('bytes=-12345678901234567890', 20));
+$rEmptyInm = new FakeResponse();
+$rEmptyInm->createResponder()->serveFile('./upload/2026/a+b/clip #1.mp4', $root . '/', $phpCfg, ['HTTP_IF_NONE_MATCH' => '   '], false, null, '.', true);
+Assert::same(200, $rEmptyInm->status);
+Assert::contains('download.mp4', (string) $rEmptyInm->getHeader('Content-Disposition'));
+
+$futureMp4 = $root . '/upload/2026/fresh.mp4';
+file_put_contents($futureMp4, '0123456789');
+touch($futureMp4, time() + 60);
+$rFreshIr = new FakeResponse();
+$rFreshIr->createResponder()->serveFile('./upload/2026/fresh.mp4', $root . '/', $phpCfg, [
+    'HTTP_RANGE' => 'bytes=0-3',
+    'HTTP_IF_RANGE' => 'Wed, 21 Oct 2099 07:28:00 GMT',
+]);
+Assert::same(200, $rFreshIr->status);
+
+$hostOnlyRedirCfg = Config::fromPiwigoConf([
+    'piwigo_privacy_default_redirect' => true,
+    'piwigo_privacy_default_image' => 'https://cdn.example.com',
+]);
+$rHostRedir = new FakeResponse();
+$rHostRedir->createResponder()->sendError(new HttpException(403, 'Forbidden'), $hostOnlyRedirCfg, '/');
+Assert::same(302, $rHostRedir->status);
+Assert::same('https://cdn.example.com', $rHostRedir->getHeader('Location'));
+
+

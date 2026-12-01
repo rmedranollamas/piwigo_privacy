@@ -2,4 +2,6 @@
 /composer.lock
 /.phpunit.result.cache
 /.phpstan/
+/tests/output/
+/tests/.sub_*
 .DS_Store

@@ -36,28 +36,6 @@ $logger = new class {
     public function debug(string $msg, string $cat = '', array $ctx = []): void { $this->logs[] = [$msg, $cat, $ctx]; }
 };
 
-final class SrcImage
-{
-    public int|string|null $id = null;
-    public string $rel_path = '';
-    public int $rotation = 0;
-    public function __construct(public array $infos)
-    {
-        $this->id = $infos['id'] ?? null;
-        $this->rel_path = (string) ($infos['path'] ?? '');
-    }
-    public function is_original(): bool { return true; }
-    public function get_path(): string { return './' . ltrim($this->rel_path, './'); }
-    public function get_size(): array { return [(int) ($this->infos['width'] ?? 1000), (int) ($this->infos['height'] ?? 800)]; }
-}
-
-final class DerivativeImage
-{
-    public function __construct(public string $type, public SrcImage $src) {}
-    public static function get_one(string $type, SrcImage $src): self { return new self($type, $src); }
-    public function same_as_source(): bool { return true; }
-}
-
 class PluginMaintain
 {
     public function __construct(public string $id = 'piwigo_privacy') {}
@@ -95,6 +73,9 @@ function build_user(int $uid, bool $cache = true): array
 function get_sql_condition_FandF(array $f, ?string $p = null): string { return ''; }
 function pwg_query(string $sql): array
 {
+    if (str_contains($sql, 'INNER JOIN `' . IMAGE_FORMAT_TABLE . '`')) {
+        return [['id' => 42, 'path' => './upload/2026/11/16/secret.jpg', 'width' => 2000, 'height' => 1500, 'rotation' => 0, 'coi' => null, 'level' => 8, 'matched_format_ext' => 'dng']];
+    }
     if (str_contains($sql, 'FROM `' . IMAGES_TABLE . '`')) {
         return [['id' => 42, 'path' => './upload/2026/11/16/secret.jpg', 'width' => 2000, 'height' => 1500, 'rotation' => 0, 'coi' => null, 'level' => 8]];
     }
@@ -111,6 +92,8 @@ function pwg_db_fetch_assoc(array &$rows): array|false
 
 class pwg_image
 {
+    public string $library = 'mock';
+    public static function get_library(?string $library = null, ?string $ext = null): string|false { return 'mock'; }
     public static function get_rotation_angle(string $p): int { return 0; }
     public static function get_rotation_code_from_angle(int $a): int { return 0; }
     public static function get_rotation_angle_from_code(int|string $c): int { return 0; }
@@ -163,9 +146,10 @@ Assert::true(isset($pwg_event_handlers['get_src_image_url'][30]));
 Assert::true(isset($pwg_event_handlers['picture_pictures_data'][30]));
 
 // 2. Test UrlRewriter idempotency (fixes ARCH-02 U_ORIGINAL double rewrite) and Private Share propagation.
-$phpCfg = Config::fromPiwigoConf(['piwigo_privacy_mode' => 'php']);
+$pluginFolder = basename(dirname(__DIR__));
+$phpCfg = Config::fromPiwigoConf(['piwigo_privacy_mode' => 'php'], $pluginFolder);
 $uOnce = UrlRewriter::modifyUrl('https://gallery.example.com/piwigo/upload/2026/11/16/a+b.jpg', 42, $phpCfg, 'https://gallery.example.com/piwigo/');
-Assert::same('https://gallery.example.com/piwigo/plugins/piwigo_privacy/get.php?img_id=42&file=upload%2F2026%2F11%2F16%2Fa%2Bb.jpg', $uOnce);
+Assert::same('https://gallery.example.com/piwigo/plugins/' . $pluginFolder . '/get.php?img_id=42&file=upload%2F2026%2F11%2F16%2Fa%2Bb.jpg', $uOnce);
 // Second invocation (picture_pictures_data after SrcImage::get_url) MUST remain identical!
 Assert::same($uOnce, UrlRewriter::modifyUrl($uOnce, 42, $phpCfg, 'https://gallery.example.com/piwigo/'));
 
@@ -174,21 +158,21 @@ $customNginxRewriteCfg = Config::fromPiwigoConf([
     'piwigo_privacy_mode' => 'nginx',
     'piwigo_privacy_rewrite_urls' => true,
     'upload_dir' => './photos',
-]);
+], $pluginFolder);
 $uPhotos1 = UrlRewriter::modifyUrl('https://gallery.example.com/piwigo/photos/2026/a.jpg', 42, $customNginxRewriteCfg, 'https://gallery.example.com/piwigo/');
 Assert::same('https://gallery.example.com/piwigo/42/photos/2026/a.jpg', $uPhotos1);
 Assert::same($uPhotos1, UrlRewriter::modifyUrl($uPhotos1, 42, $customNginxRewriteCfg, 'https://gallery.example.com/piwigo/'));
 
 // ISM-3.2: UrlRewriter -> RequestParser round-trip for ././_data/i/... and ../upload/...
 $uDotDeriv = UrlRewriter::modifyUrl('././_data/i/upload/2026/img-me.jpg', 42, $phpCfg, './');
-Assert::same('./plugins/piwigo_privacy/get.php?img_id=42&file=_data%2Fi%2Fupload%2F2026%2Fimg-me.jpg', $uDotDeriv);
+Assert::same('./plugins/' . $pluginFolder . '/get.php?img_id=42&file=_data%2Fi%2Fupload%2F2026%2Fimg-me.jpg', $uDotDeriv);
 $parsedDotRoundtrip = PiwigoPrivacy\RequestParser::parse([
     'REQUEST_URI' => '/' . substr($uDotDeriv, 2),
 ], $phpCfg);
 Assert::true($parsedDotRoundtrip->isDerivativeRequest);
 Assert::same('./_data/i/upload/2026/img-me.jpg', $parsedDotRoundtrip->normalizedPath);
 
-$parentPhpCfg = Config::fromPiwigoConf(['piwigo_privacy_mode' => 'php', 'upload_dir' => '../upload']);
+$parentPhpCfg = Config::fromPiwigoConf(['piwigo_privacy_mode' => 'php', 'upload_dir' => '../upload'], $pluginFolder);
 $uParentOrig = UrlRewriter::modifyUrl('../upload/2026/a.jpg', 42, $parentPhpCfg, './');
 $parsedParentRoundtrip = PiwigoPrivacy\RequestParser::parse([
     'REQUEST_URI' => '/' . substr($uParentOrig, 2),
@@ -408,5 +392,5 @@ foreach (['f', 'r'] as $part) {
     fclose($pipes[2]);
     $rc = proc_close($proc);
     Assert::same(0, $rc, $err);
-    Assert::same('High resolution access denied', $out);
+    Assert::same('Forbidden', $out);
 }
