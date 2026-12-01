@@ -12,41 +12,82 @@ final class Config
     public const MODE_PHP = 'php';
     public const DEFAULT_CACHE_CONTROL = 'private, max-age=300, must-revalidate';
     public const DEFAULT_CORP = 'same-origin';
+    public const DEFAULT_MAX_SOURCE_PIXELS = 100_000_000;
+    private const DEFAULT_SYNC_REGEX = '/^[a-zA-Z0-9-_.]+$/';
 
-    public string $mode;
-    public ?string $redirectHeader;
-    public string $internalPrefix;
-    public bool $rewriteUrls;
-    public bool $allowWhitespaces;
-    public bool $allowSpecialChars;
-    public bool $debug;
-    public bool $defaultRedirect;
-    public ?string $defaultImage;
-    public bool $stripMetadata;
-    public string $cacheControl;
-    public string $corp;
-    public bool $logDenials;
-    public string $dataLocation;
-    public string $derivativeDir;
-    public string $syncCharsRegex;
-    public string $pluginDirName;
-    public ?string $basePath;
-    public int $stripMetadataThreshold;
-    public bool $showExif;
-    public bool $enableFormats;
-    public bool $guestAccess;
-    public ?string $uploadDir;
+    public string $mode = self::MODE_PHP;
+    public ?string $redirectHeader = null;
+    public string $internalPrefix = '/_pwg_priv/';
+    public ?string $externalUploadPrefix = null;
+    public bool $rewriteUrls = true;
+    public bool $allowWhitespaces = false;
+    public bool $allowSpecialChars = false;
+    public bool $debug = false;
+    public bool $defaultRedirect = false;
+    public ?string $defaultImage = null;
+    public bool $stripMetadata = false;
+    public string $cacheControl = self::DEFAULT_CACHE_CONTROL;
+    public string $corp = self::DEFAULT_CORP;
+    public bool $logDenials = false;
+    public string $dataLocation = '_data/';
+    public string $derivativeDir = '_data/i/';
+    public string $syncCharsRegex = self::DEFAULT_SYNC_REGEX;
+    public string $pluginDirName = 'piwigo_privacy';
+    public ?string $basePath = null;
+    public int $stripMetadataThreshold = 256000;
+    public bool $showExif = true;
+    public bool $enableFormats = false;
+    public bool $guestAccess = true;
+    public bool $galleryLocked = false;
+    public int $maxSourcePixels = self::DEFAULT_MAX_SOURCE_PIXELS;
+    public ?string $uploadDir = './upload';
     /** @var string[] */
-    public array $pictureExt;
+    public array $pictureExt = ['jpg', 'jpeg', 'png', 'gif', 'webp'];
     /** @var string[] */
-    public array $fileExt;
+    public array $fileExt = ['jpg', 'jpeg', 'png', 'gif', 'webp'];
     /** @var string[] */
-    public array $formatExt;
+    public array $formatExt = ['cr2', 'tif', 'tiff', 'nef', 'dng', 'ai', 'psd'];
     /** @var array<string, string> */
-    public array $mimeTypesByExt;
+    public array $mimeTypesByExt = [];
+
+    private function __construct()
+    {
+    }
 
     /**
-     * @param array<string, mixed> $conf
+     * Resolves the mounted plugin directory name reliably even across symlinks.
+     *
+     * @param array<mixed> $server
+     * @param array<mixed>|null $loadedPlugins
+     */
+    public static function resolvePluginDirName(
+        string $realPluginDir,
+        array $server = [],
+        ?array $loadedPlugins = null,
+        ?string $pluginsRoot = null,
+    ): string {
+        if (isset($server['SCRIPT_NAME']) && is_string($server['SCRIPT_NAME'])
+            && preg_match('#/plugins/([^/]+)/get\.php$#', $server['SCRIPT_NAME'], $m) === 1
+        ) {
+            return $m[1];
+        }
+
+        $realSelf = @realpath($realPluginDir);
+        if ($realSelf !== false && is_array($loadedPlugins) && $pluginsRoot !== null) {
+            foreach (array_keys($loadedPlugins) as $pluginId) {
+                $idStr = (string) $pluginId;
+                if ($idStr !== '' && @realpath(rtrim($pluginsRoot, '/') . '/' . $idStr) === $realSelf) {
+                    return $idStr;
+                }
+            }
+        }
+
+        $base = basename($realPluginDir);
+        return $base !== '' ? $base : 'piwigo_privacy';
+    }
+
+    /**
+     * @param array<mixed> $conf
      */
     public static function fromPiwigoConf(array $conf, string $pluginDirName = 'piwigo_privacy'): self
     {
@@ -55,8 +96,8 @@ final class Config
 
         $rawHeader = $conf['piwigo_privacy_redirect_header'] ?? null;
         $redirectHeader = null;
-        if (is_string($rawHeader) && $rawHeader !== '' && preg_match('/^[A-Za-z0-9-]+$/', $rawHeader) === 1) {
-            $redirectHeader = $rawHeader;
+        if (is_string($rawHeader) && strcasecmp(trim($rawHeader), 'X-Accel-Redirect') === 0) {
+            $redirectHeader = 'X-Accel-Redirect';
         }
 
         $explicitMode = $conf['piwigo_privacy_mode'] ?? null;
@@ -74,108 +115,89 @@ final class Config
             $instance->redirectHeader = null;
         }
 
-        $rawPrefix = $conf['piwigo_privacy_internal_prefix'] ?? '/_pwg_priv/';
-        if (!is_string($rawPrefix) || preg_match('/[\r\n]/', $rawPrefix) === 1) {
-            $rawPrefix = '/_pwg_priv/';
-        }
-        $trimmedPrefix = trim($rawPrefix, '/');
-        $instance->internalPrefix = $trimmedPrefix === '' ? '/' : '/' . $trimmedPrefix . '/';
+        $rawPrefix = self::sanitizeHeaderValue($conf['piwigo_privacy_internal_prefix'] ?? null, '/_pwg_priv/');
+        $instance->internalPrefix = self::normalizeSlashWrapped($rawPrefix ?? '/_pwg_priv/');
+
+        $extPrefix = self::sanitizeHeaderValue($conf['piwigo_privacy_external_upload_prefix'] ?? null, null);
+        $instance->externalUploadPrefix = $extPrefix !== null ? self::normalizeSlashWrapped($extPrefix) : null;
 
         $defaultRewrite = ($instance->mode === self::MODE_PHP);
-        if (array_key_exists('piwigo_privacy_rewrite_urls', $conf)) {
-            $instance->rewriteUrls = self::toBool($conf['piwigo_privacy_rewrite_urls'], $defaultRewrite);
-        } else {
-            $instance->rewriteUrls = $defaultRewrite;
-        }
+        $instance->rewriteUrls = array_key_exists('piwigo_privacy_rewrite_urls', $conf)
+            ? self::toBool($conf['piwigo_privacy_rewrite_urls'], $defaultRewrite)
+            : $defaultRewrite;
 
         $instance->allowWhitespaces = self::toBool($conf['piwigo_privacy_allow_whitespaces'] ?? false);
         $instance->allowSpecialChars = self::toBool($conf['piwigo_privacy_allow_special_chars'] ?? false);
         $instance->debug = self::toBool($conf['piwigo_privacy_debug'] ?? false);
         $instance->defaultRedirect = self::toBool($conf['piwigo_privacy_default_redirect'] ?? false);
-
-        $defaultImg = $conf['piwigo_privacy_default_image'] ?? null;
-        $instance->defaultImage = (is_string($defaultImg) && $defaultImg !== '' && preg_match('/[\r\n]/', $defaultImg) !== 1)
-            ? $defaultImg
-            : null;
-
+        $instance->defaultImage = self::sanitizeHeaderValue($conf['piwigo_privacy_default_image'] ?? null, null);
         $instance->stripMetadata = self::toBool($conf['piwigo_privacy_strip_metadata'] ?? false);
-
-        $cc = $conf['piwigo_privacy_cache_control'] ?? self::DEFAULT_CACHE_CONTROL;
-        $instance->cacheControl = (is_string($cc) && $cc !== '' && preg_match('/[\r\n]/', $cc) !== 1)
-            ? $cc
-            : self::DEFAULT_CACHE_CONTROL;
-
-        $corp = $conf['piwigo_privacy_corp'] ?? self::DEFAULT_CORP;
-        $instance->corp = (is_string($corp) && $corp !== '' && preg_match('/[\r\n]/', $corp) !== 1)
-            ? $corp
-            : self::DEFAULT_CORP;
-
+        $instance->cacheControl = self::sanitizePrivateCacheControl($conf['piwigo_privacy_cache_control'] ?? null);
+        $instance->corp = self::sanitizeHeaderValue($conf['piwigo_privacy_corp'] ?? null, self::DEFAULT_CORP)
+            ?? self::DEFAULT_CORP;
         $instance->logDenials = self::toBool($conf['piwigo_privacy_log_denials'] ?? false);
 
         $dataLoc = $conf['data_location'] ?? '_data/';
         $dataLocStr = is_string($dataLoc) && $dataLoc !== '' ? $dataLoc : '_data/';
-        if (str_starts_with($dataLocStr, './')) {
-            $dataLocStr = substr($dataLocStr, 2);
-        }
-        $dataLocNorm = trim($dataLocStr, '/');
+        $dataLocNorm = trim(PathAndUrlPolicy::stripRelativePrefixes($dataLocStr, false), '/');
         $instance->dataLocation = ($dataLocNorm === '' ? '_data' : $dataLocNorm) . '/';
 
         if (defined('PWG_DERIVATIVE_DIR')) {
-            $derivStr = (string) constant('PWG_DERIVATIVE_DIR');
-            if (str_starts_with($derivStr, './')) {
-                $derivStr = substr($derivStr, 2);
-            }
-            $derivTrim = trim($derivStr, '/');
+            $rawDerivConst = constant('PWG_DERIVATIVE_DIR');
+            $derivStr = is_string($rawDerivConst) ? $rawDerivConst : '';
+            $derivTrim = trim(PathAndUrlPolicy::stripRelativePrefixes($derivStr, false), '/');
             $instance->derivativeDir = ($derivTrim === '' ? $instance->dataLocation . 'i' : $derivTrim) . '/';
         } else {
             $instance->derivativeDir = $instance->dataLocation . 'i/';
         }
 
-        $syncRegex = $conf['sync_chars_regex'] ?? '/^[a-zA-Z0-9-_.]+$/';
-        $instance->syncCharsRegex = (is_string($syncRegex) && $syncRegex !== '')
+        $syncRegex = $conf['sync_chars_regex'] ?? self::DEFAULT_SYNC_REGEX;
+        $instance->syncCharsRegex = (is_string($syncRegex) && $syncRegex !== '' && @preg_match($syncRegex, '') !== false)
             ? $syncRegex
-            : '/^[a-zA-Z0-9-_.]+$/';
+            : self::DEFAULT_SYNC_REGEX;
 
-        $basePath = $conf['piwigo_privacy_base_path'] ?? null;
-        if (is_string($basePath) && $basePath !== '') {
-            $trimmedBase = trim($basePath, '/');
-            $instance->basePath = $trimmedBase === '' ? '/' : '/' . $trimmedBase . '/';
-        } else {
-            $instance->basePath = null;
-        }
+        $basePath = self::sanitizeHeaderValue($conf['piwigo_privacy_base_path'] ?? null, null);
+        $instance->basePath = $basePath !== null ? self::normalizeSlashWrapped($basePath) : null;
 
         $threshold = $conf['derivatives_strip_metadata_threshold'] ?? 256000;
-        $instance->stripMetadataThreshold = is_numeric($threshold) ? (int) $threshold : 256000;
+        $instance->stripMetadataThreshold = is_numeric($threshold) ? max(0, (int) $threshold) : 256000;
         $instance->showExif = self::toBool($conf['show_exif'] ?? true, true);
         $instance->enableFormats = self::toBool($conf['enable_formats'] ?? false);
         $instance->guestAccess = self::toBool($conf['guest_access'] ?? true, true);
+        $instance->galleryLocked = self::toBool($conf['gallery_locked'] ?? false);
+
+        $maxPixels = $conf['piwigo_privacy_max_source_pixels'] ?? self::DEFAULT_MAX_SOURCE_PIXELS;
+        $instance->maxSourcePixels = is_numeric($maxPixels) && (int) $maxPixels > 0
+            ? (int) $maxPixels
+            : self::DEFAULT_MAX_SOURCE_PIXELS;
 
         $uploadDir = $conf['upload_dir'] ?? './upload';
-        $instance->uploadDir = is_string($uploadDir) && $uploadDir !== '' ? rtrim($uploadDir, '/') : null;
+        $instance->uploadDir = is_string($uploadDir) && $uploadDir !== ''
+            ? rtrim($uploadDir, '/')
+            : null;
 
-        $picExt = $conf['picture_ext'] ?? ['jpg', 'jpeg', 'png', 'gif', 'webp'];
-        $instance->pictureExt = is_array($picExt)
-            ? array_values(array_unique(array_map(static fn (mixed $e): string => strtolower((string) $e), $picExt)))
-            : ['jpg', 'jpeg', 'png', 'gif', 'webp'];
-
-        $fileExt = $conf['file_ext'] ?? array_merge(
-            $instance->pictureExt,
-            ['tiff', 'tif', 'mpg', 'zip', 'avi', 'mp3', 'ogg', 'pdf', 'svg', 'heic']
+        $instance->pictureExt = self::normalizeExtList(
+            $conf['picture_ext'] ?? null,
+            ['jpg', 'jpeg', 'png', 'gif', 'webp']
         );
-        $instance->fileExt = is_array($fileExt)
-            ? array_values(array_unique(array_map(static fn (mixed $e): string => strtolower((string) $e), $fileExt)))
-            : $instance->pictureExt;
 
-        $formatExt = $conf['format_ext'] ?? ['cr2', 'tif', 'tiff', 'nef', 'dng', 'ai', 'psd'];
-        $instance->formatExt = is_array($formatExt)
-            ? array_values(array_unique(array_map(static fn (mixed $e): string => strtolower((string) $e), $formatExt)))
-            : ['cr2', 'tif', 'tiff', 'nef', 'dng', 'ai', 'psd'];
+        $defaultFileExt = array_merge(
+            $instance->pictureExt,
+            ['tiff', 'tif', 'mpg', 'zip', 'avi', 'mp3', 'ogg', 'pdf', 'svg', 'heic', 'vtt', 'srt']
+        );
+        $instance->fileExt = self::normalizeExtList($conf['file_ext'] ?? null, $defaultFileExt);
 
+        $instance->formatExt = self::normalizeExtList(
+            $conf['format_ext'] ?? null,
+            ['cr2', 'tif', 'tiff', 'nef', 'dng', 'ai', 'psd']
+        );
+
+        $rawMimeMap = self::maybeUnserializeArray($conf['mime_types_for_ext'] ?? null);
         $mimeMap = [];
-        if (isset($conf['mime_types_for_ext']) && is_array($conf['mime_types_for_ext'])) {
-            foreach ($conf['mime_types_for_ext'] as $ext => $types) {
+        if (is_array($rawMimeMap)) {
+            foreach ($rawMimeMap as $ext => $types) {
                 $extKey = strtolower((string) $ext);
-                if (is_array($types) && isset($types[0]) && is_string($types[0])) {
+                if (is_array($types) && isset($types[0]) && is_string($types[0]) && $types[0] !== '') {
                     $mimeMap[$extKey] = $types[0];
                 } elseif (is_string($types) && $types !== '') {
                     $mimeMap[$extKey] = $types;
@@ -188,7 +210,30 @@ final class Config
     }
 
     /**
-     * Returns allowed first path segments inside Piwigo root for media delivery.
+     * Full normalized gallery-relative media prefixes allowed for direct originals/sidecars
+     * (never includes dataLocation or derivativeDir).
+     *
+     * @return string[]
+     */
+    public function getDirectMediaPrefixes(): array
+    {
+        $prefixes = ['upload/', 'galleries/'];
+
+        if ($this->uploadDir !== null) {
+            $stripped = trim(PathAndUrlPolicy::stripRelativePrefixes($this->uploadDir, true), '/');
+            if ($stripped !== '' && $stripped !== '.' && $stripped !== '..') {
+                $cand = $stripped . '/';
+                if (!in_array($cand, $prefixes, true)) {
+                    $prefixes[] = $cand;
+                }
+            }
+        }
+
+        return $prefixes;
+    }
+
+    /**
+     * Returns allowed first path segments inside Piwigo root (for legacy /<id>/... detection & tests).
      *
      * @return string[]
      */
@@ -196,17 +241,18 @@ final class Config
     {
         $roots = ['upload', 'galleries'];
 
+        $derivRoot = explode('/', trim($this->derivativeDir, '/'))[0];
+        if ($derivRoot !== '' && !in_array($derivRoot, $roots, true)) {
+            $roots[] = $derivRoot;
+        }
+
         $dataRoot = explode('/', trim($this->dataLocation, '/'))[0];
         if ($dataRoot !== '' && !in_array($dataRoot, $roots, true)) {
             $roots[] = $dataRoot;
         }
 
         if ($this->uploadDir !== null) {
-            $trimmed = $this->uploadDir;
-            while (str_starts_with($trimmed, './') || str_starts_with($trimmed, '../')) {
-                $trimmed = str_starts_with($trimmed, '../') ? substr($trimmed, 3) : substr($trimmed, 2);
-            }
-            $trimmed = ltrim($trimmed, '/');
+            $trimmed = trim(PathAndUrlPolicy::stripRelativePrefixes($this->uploadDir, true), '/');
             if ($trimmed !== '' && $trimmed !== '.' && $trimmed !== '..') {
                 $first = explode('/', $trimmed)[0];
                 if ($first !== '' && $first !== '.' && $first !== '..' && !in_array($first, $roots, true)) {
@@ -223,7 +269,38 @@ final class Config
         return $roots;
     }
 
-    private static function toBool(mixed $value, bool $default = false): bool
+    /**
+     * Returns concrete filesystem directories permitted for realpath() symlink containment checks.
+     *
+     * @return string[]
+     */
+    public function getAllowedRealBaseDirs(
+        string $rootPath,
+        bool $includeDerivativeDir = true,
+        bool $includeThemesAndPlugins = false,
+    ): array {
+        $dirs = [
+            PathAndUrlPolicy::joinRoot($rootPath, 'upload'),
+            PathAndUrlPolicy::joinRoot($rootPath, 'galleries'),
+        ];
+
+        if ($this->uploadDir !== null && $this->uploadDir !== '.' && $this->uploadDir !== '..') {
+            $dirs[] = PathAndUrlPolicy::joinRoot($rootPath, $this->uploadDir);
+        }
+
+        if ($includeDerivativeDir) {
+            $dirs[] = PathAndUrlPolicy::joinRoot($rootPath, rtrim($this->derivativeDir, '/'));
+        }
+
+        if ($includeThemesAndPlugins) {
+            $dirs[] = PathAndUrlPolicy::joinRoot($rootPath, 'themes');
+            $dirs[] = PathAndUrlPolicy::joinRoot($rootPath, 'plugins');
+        }
+
+        return array_values(array_unique($dirs));
+    }
+
+    public static function toBool(mixed $value, bool $default = false): bool
     {
         if ($value === null) {
             return $default;
@@ -242,8 +319,73 @@ final class Config
             if (in_array($norm, ['', '0', 'false', 'n', 'no', 'off'], true)) {
                 return false;
             }
-            return true;
+            return $default;
         }
-        return (bool) $value;
+        return $default;
+    }
+
+    private static function sanitizeHeaderValue(mixed $value, ?string $default): ?string
+    {
+        if (!is_string($value) || $value === '' || preg_match('/[\x00-\x1F\x7F]/', $value) === 1) {
+            return $default;
+        }
+        return $value;
+    }
+
+    private static function sanitizePrivateCacheControl(mixed $raw): string
+    {
+        $clean = self::sanitizeHeaderValue($raw, null);
+        if ($clean === null) {
+            return self::DEFAULT_CACHE_CONTROL;
+        }
+
+        $stripped = preg_replace('/(?:^|,)\s*(?:public|s-maxage\s*=\s*\d+)\s*(?=,|$)/i', '', $clean);
+        $normalized = trim(preg_replace('/\s*,\s*,+/', ', ', (string) $stripped) ?? '', " \t,");
+        if ($normalized === '') {
+            return self::DEFAULT_CACHE_CONTROL;
+        }
+        if (preg_match('/\b(?:private|no-store)\b/i', $normalized) !== 1) {
+            return 'private, ' . $normalized;
+        }
+        return $normalized;
+    }
+
+    private static function normalizeSlashWrapped(string $raw): string
+    {
+        $trimmed = trim($raw, '/');
+        return $trimmed === '' ? '/' : '/' . $trimmed . '/';
+    }
+
+    private static function maybeUnserializeArray(mixed $value): mixed
+    {
+        if (is_string($value) && $value !== '' && function_exists('\\safe_unserialize')) {
+            return \safe_unserialize($value);
+        }
+        return $value;
+    }
+
+    /**
+     * @param string[] $default
+     * @return string[]
+     */
+    private static function normalizeExtList(mixed $raw, array $default): array
+    {
+        $resolved = self::maybeUnserializeArray($raw);
+        if (!is_array($resolved)) {
+            return array_values(array_unique($default));
+        }
+
+        $out = [];
+        foreach ($resolved as $item) {
+            if (!is_scalar($item)) {
+                continue;
+            }
+            $ext = strtolower(trim((string) $item));
+            if ($ext !== '') {
+                $out[] = $ext;
+            }
+        }
+
+        return array_values(array_unique($out));
     }
 }

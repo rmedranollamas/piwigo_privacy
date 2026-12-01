@@ -1,7 +1,7 @@
 {
   "name": "rmedranollamas/piwigo_privacy",
   "description": "Privacy and access control plugin for Piwigo with Nginx X-Accel-Redirect, full i.php derivative parity, and Piwigo 16 support",
-  "type": "project",
+  "type": "piwigo-plugin",
   "license": "GPL-2.0-or-later",
   "require": {
     "php": ">=8.2"
@@ -21,8 +21,9 @@
     }
   },
   "scripts": {
-    "lint": "find . -maxdepth 3 -name '*.php' -not -path './vendor/*' -print0 | xargs -0 -n1 php -l",
-    "phpstan": "phpstan analyse --no-progress",
-    "test": "tester tests -C"
+    "lint": "find . \\( -name '*.php' -o -name '*.phpt' \\) -not -path './vendor/*' -print0 | xargs -0 -n1 php -l",
+    "phpstan": "phpstan analyse --no-progress --memory-limit=512M",
+    "test": "tester tests -C",
+    "test:coverage": "php -d pcov.enabled=1 -d pcov.directory=. tests/check_coverage.php"
   }
 }
