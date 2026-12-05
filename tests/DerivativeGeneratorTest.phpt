@@ -1035,7 +1035,11 @@ class Imagick {
     public static int \$w = 1000;
     public static int \$h = 1000;
     public static int \$frames = 5;
-    public function pingImage(string \$p): bool { return true; }
+    public static string \$mode = 'ok';
+    public function pingImage(string \$p): bool {
+        if (self::\$mode === 'throw') { throw new \RuntimeException('ping fail'); }
+        return self::\$mode === 'ok';
+    }
     public function getImageWidth(): int { return self::\$w; }
     public function getImageHeight(): int { return self::\$h; }
     public function getNumberImages(): int { return self::\$frames; }
@@ -1048,18 +1052,22 @@ class Imagick {
     'picture_ext' => ['heic'],
 ]);
 \$parsed = PiwigoPrivacy\DerivativeGenerator::parseRequestPath('./_data/i/upload/2026/unreadable-th.heic', \$cfg);
-try {
-    PiwigoPrivacy\DerivativeGenerator::ensureGenerated(
-        \$parsed,
-        ['id' => 707, 'path' => './upload/2026/unreadable.heic', 'width' => 100, 'height' => 100],
-        {$rootExport},
-        \$cfg
-    );
-    echo 'UNEXPECTED_PASS';
-    exit(1);
-} catch (PiwigoPrivacy\HttpException \$e) {
-    echo \$e->statusCode . ':' . \$e->getMessage();
+\$out = [];
+foreach (['ok', 'false', 'throw'] as \$m) {
+    Imagick::\$mode = \$m;
+    try {
+        PiwigoPrivacy\DerivativeGenerator::ensureGenerated(
+            \$parsed,
+            ['id' => 707, 'path' => './upload/2026/unreadable.heic', 'width' => 100, 'height' => 100],
+            {$rootExport},
+            \$cfg
+        );
+        \$out[] = 'UNEXPECTED_PASS';
+    } catch (PiwigoPrivacy\HttpException \$e) {
+        \$out[] = \$e->statusCode . ':' . \$e->getMessage();
+    }
 }
+echo implode('|', \$out);
 PHP);
     $imCmd = [PHP_BINARY];
     $covOut = getenv('PWG_COV_OUT_DIR');
@@ -1081,7 +1089,10 @@ PHP);
     fclose($pipes[2]);
     $imRc = proc_close($proc);
     Assert::same(0, $imRc, $imErr);
-    Assert::same('422:Source image dimensions exceed safety limit', $imOut);
+    Assert::same(
+        '422:Source image dimensions exceed safety limit|422:Unable to determine source image dimensions|422:Unable to determine source image dimensions',
+        $imOut
+    );
 }
 
 // 21. SEC-016: ensureStrippedOriginal() mirrored EXIF orientations (2 = flip h, 4 = flip v) & cache hit
@@ -1182,6 +1193,138 @@ fclose($pPipes[1]);
 fclose($pPipes[2]);
 Assert::same(0, proc_close($pProc), $pErr);
 Assert::same('100x200,100x200', $pOut);
+
+// 23. Additional metadata-scanner & frame-counter edge cases (non-EXIF APP1, restart marker, >128B COM, GPS IFD,
+// truncated/non-magic JPEG/PNG/WebP, GIF with Local Color Table, TIFF & GIF in fileHasMetadata, CLI mock DB budget)
+$vendorApp1 = "VendorCustom\x00" . str_repeat('V', 50);
+$benignSpecialJpg = "\xFF\xD8\xFF\xD0\xFF\xE1" . pack('n', strlen($vendorApp1) + 2) . $vendorApp1 . substr($jpegBytes, 2);
+file_put_contents($metaDerivPath, $benignSpecialJpg);
+touch($metaDerivPath, time() + 20);
+Assert::false(DerivativeGenerator::ensureGenerated(
+    $parsedMetaJpg,
+    ['id' => 601, 'path' => './upload/2026/meta_test.jpg', 'width' => 200, 'height' => 150, 'rotation' => 0],
+    $root . '/',
+    $stripForceCfg
+)->generatedNow);
+
+// Truncated JPEG and non-JPEG bytes cached at .jpg hit cache without crashing
+foreach (['NOT_A_JPEG', "\xFF\xD8\xFF\xE0\x00", "\xFF\xD8\xFF\xE0\x00\x01"] as $oddJpg) {
+    file_put_contents($metaDerivPath, $oddJpg);
+    touch($metaDerivPath, time() + 20);
+    Assert::false(DerivativeGenerator::ensureGenerated(
+        $parsedMetaJpg,
+        ['id' => 601, 'path' => './upload/2026/meta_test.jpg', 'width' => 200, 'height' => 150, 'rotation' => 0],
+        $root . '/',
+        $stripForceCfg
+    )->generatedNow);
+}
+
+// >128B COM comment triggers regeneration
+$longCom = str_repeat('C', 140);
+$longComJpg = "\xFF\xD8\xFF\xFE" . pack('n', strlen($longCom) + 2) . $longCom . substr($jpegBytes, 2);
+file_put_contents($metaDerivPath, $longComJpg);
+touch($metaDerivPath, time() + 20);
+Assert::true(DerivativeGenerator::ensureGenerated(
+    $parsedMetaJpg,
+    ['id' => 601, 'path' => './upload/2026/meta_test.jpg', 'width' => 200, 'height' => 150, 'rotation' => 0],
+    $root . '/',
+    $stripForceCfg,
+    static fn (string $p): \PiwigoPrivacy\GdImageAdapter => new \PiwigoPrivacy\GdImageAdapter($p)
+)->generatedNow);
+
+// JPEG with EXIF GPS sub-IFD (tag 0x8825) triggers exifReadDetectsMetadata() GPS check
+$gpsTiff = "II\x2a\x00\x08\x00\x00\x00\x01\x00"
+    . "\x25\x88\x04\x00\x01\x00\x00\x00\x1a\x00\x00\x00" // Tag 0x8825 GPSInfo IFD pointer -> offset 26
+    . "\x00\x00\x00\x00"
+    . "\x01\x00"                                       // 1 entry in GPS IFD
+    . "\x01\x00\x02\x00\x02\x00\x00\x00N\x00\x00\x00"  // GPSLatitudeRef = "N\0"
+    . "\x00\x00\x00\x00";
+$gpsPayload = "Exif\x00\x00" . $gpsTiff;
+$gpsJpg = "\xFF\xD8\xFF\xE1" . pack('n', strlen($gpsPayload) + 2) . $gpsPayload . substr($jpegBytes, 2);
+file_put_contents($metaDerivPath, $gpsJpg);
+touch($metaDerivPath, time() + 20);
+Assert::true(DerivativeGenerator::ensureGenerated(
+    $parsedMetaJpg,
+    ['id' => 601, 'path' => './upload/2026/meta_test.jpg', 'width' => 200, 'height' => 150, 'rotation' => 0],
+    $root . '/',
+    $stripForceCfg,
+    static fn (string $p): \PiwigoPrivacy\GdImageAdapter => new \PiwigoPrivacy\GdImageAdapter($p)
+)->generatedNow);
+
+// Non-PNG & truncated PNG cached files, non-WebP cached file, cached GIF & cached TIFF in fileHasMetadata
+foreach (['NOT_PNG', "\x89PNG\r\n\x1A\n\x00\x00"] as $oddPng) {
+    file_put_contents($metaPngDeriv, $oddPng);
+    touch($metaPngDeriv, time() + 20);
+    Assert::false(DerivativeGenerator::ensureGenerated(
+        $parsedMetaPng,
+        ['id' => 602, 'path' => './upload/2026/meta_png.png', 'width' => 80, 'height' => 60, 'rotation' => 0],
+        $root . '/',
+        $stripForceCfg
+    )->generatedNow);
+}
+if (isset($metaWebpDeriv, $parsedMetaWebp)) {
+    file_put_contents($metaWebpDeriv, 'NOT_WEBP');
+    touch($metaWebpDeriv, time() + 20);
+    Assert::false(DerivativeGenerator::ensureGenerated(
+        $parsedMetaWebp,
+        ['id' => 603, 'path' => './upload/2026/meta_webp.webp', 'width' => 80, 'height' => 60, 'rotation' => 0],
+        $root . '/',
+        $stripForceCfg
+    )->generatedNow);
+}
+
+// Cached GIF (default arm) and cached TIFF ('tif' arm) in fileHasMetadata()
+$gifStripCfg = Config::fromPiwigoConf([
+    'piwigo_privacy_mode' => 'nginx',
+    'piwigo_privacy_strip_metadata' => true,
+    'picture_ext' => ['jpg', 'png', 'gif', 'webp', 'tif'],
+]);
+file_put_contents($root . '/_data/i/upload/2026/anim_ok-th.gif', file_get_contents($animGifOk));
+touch($root . '/_data/i/upload/2026/anim_ok-th.gif', time() + 20);
+Assert::false(DerivativeGenerator::ensureGenerated(
+    DerivativeGenerator::parseRequestPath('./_data/i/upload/2026/anim_ok-th.gif', $gifStripCfg),
+    ['id' => 705, 'path' => './upload/2026/anim_ok.gif', 'width' => 20, 'height' => 20, 'rotation' => 0],
+    $root . '/',
+    $gifStripCfg
+)->generatedNow);
+
+file_put_contents($root . '/upload/2026/sample.tif', $gpsTiff);
+file_put_contents($root . '/_data/i/upload/2026/sample-th.tif', 'NOT_A_TIFF');
+touch($root . '/_data/i/upload/2026/sample-th.tif', time() + 20);
+Assert::false(DerivativeGenerator::ensureGenerated(
+    DerivativeGenerator::parseRequestPath('./_data/i/upload/2026/sample-th.tif', $gifStripCfg),
+    ['id' => 708, 'path' => './upload/2026/sample.tif', 'width' => 20, 'height' => 20, 'rotation' => 0],
+    $root . '/',
+    $gifStripCfg
+)->generatedNow);
+
+// GIF with Local Color Table (0x80) & truncated sub-block exercises LCT skip + truncated GIF termination
+$gifLct = 'GIF89a' . pack('vvCCC', 20, 20, 0x80, 0, 0) . "\x00\x00\x00\xFF\xFF\xFF"
+    . "\x2C" . pack('vvvvC', 0, 0, 1, 1, 0x80) . "\x00\x00\x00\xFF\xFF\xFF" . "\x02\x02\x4C\x01\x00"
+    . "\x2C" . pack('vvvvC', 0, 0, 1, 1, 0) . "\x02\x05"; // Truncated sub-block
+$gifLctPath = $root . '/upload/2026/anim_lct.gif';
+file_put_contents($gifLctPath, $gifLct);
+Assert::true(DerivativeGenerator::ensureGenerated(
+    DerivativeGenerator::parseRequestPath('./_data/i/upload/2026/anim_lct-th.gif', $animBudgetCfg),
+    ['id' => 709, 'path' => './upload/2026/anim_lct.gif', 'width' => 20, 'height' => 20, 'rotation' => 0],
+    $root . '/',
+    $animBudgetCfg
+)->generatedNow);
+
+// CLI test-double with unreadable disk file still enforces DB pixel budget (422)
+Assert::exception(
+    static fn () => DerivativeGenerator::ensureGenerated(
+        $parsedCorrupt,
+        ['id' => 710, 'path' => './upload/2026/unreadable.heic', 'width' => 50000, 'height' => 50000],
+        $root . '/',
+        $corruptHeicCfg,
+        static fn (string $p): pwg_image => new pwg_image($p)
+    ),
+    HttpException::class,
+    '%a?%exceed safety limit%a?%',
+    422
+);
+
 
 
 

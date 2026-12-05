@@ -510,6 +510,12 @@ foreach (['/piwigo/', 'https://gallery.tld/piwigo/'] as $subAbsRoot) {
     Assert::same('/piwigo/themes/default/denied.png', $rSubValid->getHeader('Location'));
 }
 
+// Slash-only download filename falls back cleanly to download.<ext>
+$rSlashName = new FakeResponse();
+$rSlashName->createResponder()->serveFile('./upload/2026/vector.svg', $root . '/', $phpCfg, ['REQUEST_METHOD' => 'GET'], false, null, '/', true);
+Assert::contains('download.svg', (string) $rSlashName->getHeader('Content-Disposition'));
+
+
 
 
 

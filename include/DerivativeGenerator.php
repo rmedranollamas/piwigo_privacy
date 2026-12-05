@@ -578,10 +578,7 @@ final class DerivativeGenerator
             $limit = min(65536, max(4096, ($maxFrames + 2) * 4));
             for ($iter = 0; $iter < $limit; $iter++) {
                 $intro = fread($fp, 1);
-                if (!is_string($intro) || $intro === '' || ord($intro) === 0x3B) {
-                    break;
-                }
-                $b = ord($intro);
+                $b = (is_string($intro) && $intro !== '') ? ord($intro) : 0x3B;
                 if ($b === 0x2C) {
                     if (++$frames > $maxFrames) {
                         return $frames;
@@ -590,9 +587,8 @@ final class DerivativeGenerator
                     if (!is_string($desc) || strlen($desc) !== 9) {
                         break;
                     }
-                    $lctPacked = ord($desc[8]);
-                    if (($lctPacked & 0x80) !== 0) {
-                        fseek($fp, 3 * (1 << (($lctPacked & 0x07) + 1)), SEEK_CUR);
+                    if ((ord($desc[8]) & 0x80) !== 0) {
+                        fseek($fp, 3 * (1 << ((ord($desc[8]) & 0x07) + 1)), SEEK_CUR);
                     }
                     if (fseek($fp, 1, SEEK_CUR) !== 0 || !self::skipGifSubBlocks($fp)) {
                         break;
@@ -625,9 +621,7 @@ final class DerivativeGenerator
             if ($subLen === 0) {
                 return true;
             }
-            if (fseek($fp, $subLen, SEEK_CUR) !== 0) {
-                return false;
-            }
+            fseek($fp, $subLen, SEEK_CUR);
         }
         return false;
     }
@@ -664,16 +658,14 @@ final class DerivativeGenerator
             }
             for ($i = 0; $i < $maxChunks; $i++) {
                 $chunkHdr = fread($fp, 8);
-                if (!is_string($chunkHdr) || strlen($chunkHdr) !== 8) {
-                    return;
-                }
-                if (!$visitor(substr($chunkHdr, 0, 4))) {
+                if (!is_string($chunkHdr) || strlen($chunkHdr) !== 8 || !$visitor(substr($chunkHdr, 0, 4))) {
                     return;
                 }
                 $chunkLen = self::unpackUint(substr($chunkHdr, 4, 4), 'V');
-                if ($chunkLen < 0 || fseek($fp, $chunkLen + ($chunkLen & 1), SEEK_CUR) !== 0) {
+                if ($chunkLen < 0) {
                     return;
                 }
+                fseek($fp, $chunkLen + ($chunkLen & 1), SEEK_CUR);
             }
         } finally {
             @fclose($fp);
@@ -700,48 +692,31 @@ final class DerivativeGenerator
             $rotCode = (int) $elementInfo['rotation'];
             $angle = self::hasPwgImageMethod('get_rotation_angle_from_code')
                 ? (int) pwg_image::get_rotation_angle_from_code((string) $elementInfo['rotation'])
-                : match ($rotCode) {
-                    1 => 270,
-                    2 => 180,
-                    3 => 90,
-                    default => 0,
-                };
+                : ([1 => 270, 2 => 180, 3 => 90][$rotCode] ?? 0);
             return ['angle' => $angle, 'flip' => null];
         }
 
         // Check EXIF orientations (mirrored 2, 4, 5, 7 plus standard 3, 6, 8) when exif_read_data() is available.
-        $flip = null;
         $exifOrient = 0;
         if (\function_exists('exif_read_data')) {
             $exif = @exif_read_data($srcFullPath, 'IFD0', false);
             $exifOrient = is_array($exif) && isset($exif['Orientation']) && is_numeric($exif['Orientation'])
                 ? (int) $exif['Orientation']
                 : 0;
-            if ($exifOrient === 2) {
-                return ['angle' => 0, 'flip' => 'h'];
-            }
-            if ($exifOrient === 4) {
-                return ['angle' => 0, 'flip' => 'v'];
-            }
-            if ($exifOrient === 5) {
-                return ['angle' => 270, 'flip' => 'h'];
-            }
-            if ($exifOrient === 7) {
-                return ['angle' => 90, 'flip' => 'h'];
+            $mirrored = [
+                2 => ['angle' => 0, 'flip' => 'h'],
+                4 => ['angle' => 0, 'flip' => 'v'],
+                5 => ['angle' => 270, 'flip' => 'h'],
+                7 => ['angle' => 90, 'flip' => 'h'],
+            ];
+            if (isset($mirrored[$exifOrient])) {
+                return $mirrored[$exifOrient];
             }
         }
 
-        if (self::hasPwgImageMethod('get_rotation_angle')) {
-            $detected = pwg_image::get_rotation_angle($srcFullPath);
-            $rotationAngle = is_numeric($detected) ? (int) $detected : 0;
-        } else {
-            $rotationAngle = match ($exifOrient) {
-                3 => 180,
-                6 => 270,
-                8 => 90,
-                default => 0,
-            };
-        }
+        $rotationAngle = self::hasPwgImageMethod('get_rotation_angle')
+            ? (int) (pwg_image::get_rotation_angle($srcFullPath) ?? 0)
+            : ([3 => 180, 6 => 270, 8 => 90][$exifOrient] ?? 0);
         if (isset($elementInfo['id'])
             && is_numeric($elementInfo['id'])
             && \function_exists('single_update')
@@ -755,7 +730,7 @@ final class DerivativeGenerator
             );
         }
 
-        return ['angle' => $rotationAngle, 'flip' => $flip];
+        return ['angle' => $rotationAngle, 'flip' => null];
     }
 
     private static function hasPwgImageMethod(string $method): bool
@@ -942,28 +917,18 @@ final class DerivativeGenerator
      */
     private static function fileHasMetadata(string $path, string $ext): bool
     {
-        $extLower = strtolower(ltrim($ext, '.'));
-        if (in_array($extLower, ['jpg', 'jpeg', 'jpe'], true)) {
-            return self::exifReadDetectsMetadata($path) || self::jpegHasMetadataMarkers($path);
-        }
-        if ($extLower === 'tif' || $extLower === 'tiff') {
-            return self::exifReadDetectsMetadata($path);
-        }
-        if ($extLower === 'png') {
-            return self::pngHasMetadataChunks($path);
-        }
-        if ($extLower === 'webp') {
-            return self::webpHasMetadataChunks($path);
-        }
-        return false;
+        return match (strtolower(ltrim($ext, '.'))) {
+            'jpg', 'jpeg', 'jpe' => self::exifReadDetectsMetadata($path) || self::jpegHasMetadataMarkers($path),
+            'tif', 'tiff' => self::exifReadDetectsMetadata($path),
+            'png' => self::pngHasMetadataChunks($path),
+            'webp' => self::webpHasMetadataChunks($path),
+            default => false,
+        };
     }
 
     private static function exifReadDetectsMetadata(string $path): bool
     {
-        if (!\function_exists('exif_read_data')) {
-            return false;
-        }
-        $exif = @exif_read_data($path, 'EXIF,GPS,IFD0', true);
+        $exif = \function_exists('exif_read_data') ? @exif_read_data($path, 'EXIF,GPS,IFD0', true) : false;
         if (!is_array($exif)) {
             return false;
         }
@@ -989,16 +954,10 @@ final class DerivativeGenerator
             if (fread($fp, 2) !== "\xFF\xD8") {
                 return false;
             }
-            for ($i = 0; $i < 256; $i++) {
-                if (fread($fp, 1) !== "\xFF") {
-                    return false;
-                }
+            for ($i = 0; $i < 256 && fread($fp, 1) === "\xFF"; $i++) {
                 do {
                     $mByte = fread($fp, 1);
-                    if (!is_string($mByte) || $mByte === '') {
-                        return false;
-                    }
-                    $marker = ord($mByte);
+                    $marker = (is_string($mByte) && $mByte !== '') ? ord($mByte) : 0xD9;
                 } while ($marker === 0xFF);
 
                 if ($marker === 0xDA || $marker === 0xD9) {
@@ -1009,41 +968,28 @@ final class DerivativeGenerator
                 }
 
                 $lenBytes = fread($fp, 2);
-                $segLen = (is_string($lenBytes) && strlen($lenBytes) === 2) ? self::unpackUint($lenBytes, 'n') : -1;
-                if ($segLen < 2) {
+                $payloadLen = (is_string($lenBytes) && strlen($lenBytes) === 2) ? (self::unpackUint($lenBytes, 'n') - 2) : -1;
+                if ($payloadLen < 0) {
                     return false;
                 }
-                $payloadLen = $segLen - 2;
-
                 if ($marker === 0xE1 && $payloadLen > 0) {
-                    $head = fread($fp, min($payloadLen, 36));
-                    if (!is_string($head)) {
-                        return false;
-                    }
+                    $head = (string) fread($fp, min($payloadLen, 36));
                     if (str_starts_with($head, "Exif\x00\x00")
                         || str_starts_with($head, "http://ns.adobe.com/xap/1.0/\x00")
                         || str_starts_with($head, "http://ns.adobe.com/xmp/extension/\x00")
                     ) {
                         return true;
                     }
-                    $rem = $payloadLen - strlen($head);
-                    if ($rem > 0 && fseek($fp, $rem, SEEK_CUR) !== 0) {
-                        return false;
-                    }
+                    fseek($fp, max(0, $payloadLen - strlen($head)), SEEK_CUR);
                 } elseif ($marker === 0xED && $payloadLen > 0) {
                     return true;
                 } elseif ($marker === 0xFE && $payloadLen > 0) {
-                    if ($payloadLen > 128) {
+                    $comment = $payloadLen <= 128 ? (string) fread($fp, $payloadLen) : '';
+                    if ($payloadLen > 128 || preg_match('/^CREATOR: gd-jpeg v[^\r\n]{1,64}\r?\n?$/', $comment) !== 1) {
                         return true;
                     }
-                    $comment = fread($fp, $payloadLen);
-                    if (!is_string($comment)
-                        || preg_match('/^CREATOR: gd-jpeg v[^\r\n]{1,64}\r?\n?$/', $comment) !== 1
-                    ) {
-                        return true;
-                    }
-                } elseif ($payloadLen > 0 && fseek($fp, $payloadLen, SEEK_CUR) !== 0) {
-                    return false;
+                } elseif ($payloadLen > 0) {
+                    fseek($fp, $payloadLen, SEEK_CUR);
                 }
             }
             return false;
@@ -1072,9 +1018,10 @@ final class DerivativeGenerator
                 if (in_array($chunkType, ['eXIf', 'tEXt', 'iTXt', 'zTXt'], true)) {
                     return true;
                 }
-                if ($chunkType === 'IEND' || $chunkLen < 0 || fseek($fp, $chunkLen + 4, SEEK_CUR) !== 0) {
+                if ($chunkType === 'IEND' || $chunkLen < 0) {
                     return false;
                 }
+                fseek($fp, $chunkLen + 4, SEEK_CUR);
             }
             return false;
         } finally {

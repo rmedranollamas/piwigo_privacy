@@ -383,6 +383,27 @@ $rISlashWithB = RequestParser::parse([
 Assert::same('./_data/i/upload/2026/photo-me.jpg', $rISlashWithB->normalizedPath);
 Assert::same('88', $rISlashWithB->cacheBusterValue);
 
+// Literal '&' inside i.php? filename before recognized '&b=55' and empty inner query params after '?'
+$rAmpInName = RequestParser::parse([
+    'REQUEST_URI' => '/plugins/piwigo_privacy/get.php?img_id=42&file=i.php%3F%2Fupload%2F2026%2Fa%26b-me.jpg%26b%3D55',
+], $specialPhpCfg);
+Assert::same('./_data/i/upload/2026/a&b-me.jpg', $rAmpInName->normalizedPath);
+Assert::same('55', $rAmpInName->cacheBusterValue);
+
+Assert::same(
+    './upload/2026/photo?&.jpg',
+    RequestParser::parse([
+        'REQUEST_URI' => '/plugins/piwigo_privacy/get.php?img_id=42&file=upload%2F2026%2Fphoto%3F%26.jpg',
+    ], $specialPhpCfg)->normalizedPath
+);
+Assert::same(
+    './upload/2026/photo.jpg?&',
+    RequestParser::parse([
+        'REQUEST_URI' => '/plugins/piwigo_privacy/get.php?img_id=42&file=upload%2F2026%2Fphoto.jpg%3F%26',
+    ], $specialPhpCfg)->normalizedPath
+);
+
+
 
 
 
