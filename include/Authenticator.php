@@ -11,13 +11,32 @@ namespace PiwigoPrivacy;
 final class Authenticator
 {
     private const API_KEY_PATTERN = '/^pkid-\d{8}-[a-zA-Z0-9]{20}:[a-zA-Z0-9]{40}$/';
-    private const AUTH_PARAM_PATTERN = '/^[a-zA-Z0-9:_-]{16,128}$/';
+    public const AUTH_PARAM_PATTERN = '/^[a-zA-Z0-9]{30}$/';
 
     private static bool $earlyApiAuthenticated = false;
     private static ?HttpException $earlyAuthException = null;
     private static bool $bootStateless = false;
     /** @var string[] */
     private static array $bootCookieNames = [];
+
+    /**
+     * Verifies that a Piwigo $user array contains a populated, non-stale user_cache snapshot (SEC-001, SEC-010).
+     * Rejects missing/null/non-string forbidden_categories and null or truthy need_update values (including 'true').
+     *
+     * @param array<mixed> $user
+     */
+    public static function isPermissionCacheValid(array $user): bool
+    {
+        if (!isset($user['forbidden_categories']) || !is_string($user['forbidden_categories'])) {
+            return false;
+        }
+
+        if (array_key_exists('need_update', $user) && Config::toBool($user['need_update'], true)) {
+            return false;
+        }
+
+        return true;
+    }
 
     /**
      * Must be invoked before including Piwigo's include/common.inc.php so PHP's
@@ -31,7 +50,7 @@ final class Authenticator
     }
 
     /**
-     * Neutralizes stateful/cache-bypassing query/server variables before common.inc.php runs.
+     * Neutralizes stateful/cache-bypassing query/body/cookie/server variables before common.inc.php runs (SEC-011).
      *
      * @param array<string|int, mixed> $get
      * @param array<string|int, mixed> $post
@@ -58,23 +77,13 @@ final class Authenticator
             }
         }
 
-        unset(
-            $get['act'],
-            $request['act'],
-            $get['auth'],
-            $request['auth'],
-            $get['method'],
-            $post['method'],
-            $request['method'],
-            $server['REDIRECT_URL'],
-            $server['REDIRECT_SCRIPT_NAME']
-        );
-
-        foreach (array_keys($get) as $key) {
-            if (is_string($key) && str_starts_with($key, 'ato_')) {
-                unset($get[$key], $request[$key]);
-            }
-        }
+        // RequestParser reads exclusively from $_SERVER['REQUEST_URI'], so clear all query/body
+        // superglobals before common.inc.php executes (blocking filter=, mobile=, act=, method=,
+        // ato_*, and PHP 8 array-parameter TypeErrors during Piwigo bootstrap).
+        $get = [];
+        $post = [];
+        $request = [];
+        unset($server['REDIRECT_URL'], $server['REDIRECT_SCRIPT_NAME']);
 
         $hasApiHeader = isset($server['HTTP_X_PIWIGO_API'])
             && is_string($server['HTTP_X_PIWIGO_API'])
@@ -87,7 +96,21 @@ final class Authenticator
             self::$bootCookieNames = [];
             $hadSessionCookie = false;
         } else {
-            self::$bootCookieNames = array_map('strval', array_keys($cookie));
+            // Strip non-string cookie entries (preventing TypeError on e.g. pwg_remember[])
+            // and the 'lang' cookie which is unused for read-only media serving.
+            $cleanCookie = [];
+            foreach ($cookie as $k => $v) {
+                if (!is_string($k) || !is_string($v)) {
+                    continue;
+                }
+                if (strtolower($k) === 'lang') {
+                    continue;
+                }
+                $cleanCookie[$k] = $v;
+            }
+            $cookie = $cleanCookie;
+
+            self::$bootCookieNames = array_keys($cookie);
             $sessName = session_name();
             $hadSessionCookie = ($sessName !== false && isset($cookie[$sessName])) || isset($cookie['pwg_id']);
         }
@@ -122,7 +145,7 @@ final class Authenticator
     }
 
     /**
-     * Completes authentication, verifies user permission cache integrity (SEC-001),
+     * Completes authentication, verifies user permission cache integrity (SEC-001, SEC-010),
      * releases session locks immediately, and returns an immutable AuthenticatedPrincipal.
      *
      * @param array<mixed> $server
@@ -164,15 +187,20 @@ final class Authenticator
         // Reset flag for subsequent in-process calls (e.g. unit tests).
         self::$earlyApiAuthenticated = false;
 
-        // SEC-001: Ensure user_cache permissions were actually loaded (never bypassed via user_use_cache=false).
+        // SEC-001 / SEC-010: Ensure user_cache permissions were actually loaded (for both session and stateless requests).
         $cacheBypassed = is_array($page) && (($page['user_use_cache'] ?? true) === false);
-        $cacheMissing = !array_key_exists('forbidden_categories', $user) || (($user['need_update'] ?? false) === true);
-        if (!$isStateless && ($cacheBypassed || $cacheMissing) && \function_exists('build_user')) {
+        $cacheValid = self::isPermissionCacheValid($user);
+        if (($cacheBypassed || !$cacheValid) && \function_exists('build_user')) {
             $uid = isset($user['id']) && is_numeric($user['id']) ? (int) $user['id'] : 0;
             if ($uid > 0) {
                 $rebuilt = \build_user($uid, true);
                 if ($rebuilt !== []) {
                     $user = $rebuilt;
+                    $cacheValid = self::isPermissionCacheValid($user);
+                    if ($cacheValid && $cacheBypassed) {
+                        $page['user_use_cache'] = true;
+                        $cacheBypassed = false;
+                    }
                 }
             }
         }
@@ -189,8 +217,7 @@ final class Authenticator
         $enabledHighRaw = $user['enabled_high'] ?? false;
         $enabledHigh = $isAdmin || Config::toBool($enabledHighRaw);
 
-        $cacheVerified = array_key_exists('forbidden_categories', $user)
-            && (($user['need_update'] ?? false) !== true);
+        $cacheVerified = !$cacheBypassed && $cacheValid;
 
         $principal = new AuthenticatedPrincipal(
             userId: isset($user['id']) && is_numeric($user['id']) ? (int) $user['id'] : 0,
@@ -230,34 +257,21 @@ final class Authenticator
 
     public static function releaseSessionLock(bool $stateless = false, ?bool $hadSessionCookie = null): void
     {
-        if (session_status() !== PHP_SESSION_ACTIVE) {
-            return;
-        }
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            $hasCookie = $hadSessionCookie ?? self::hasSessionCookie();
 
-        $hasCookie = $hadSessionCookie ?? self::hasSessionCookie();
-
-        if ($stateless) {
             if (!$hasCookie) {
+                // Cookieless read-only guest/API/pshare hits must not mint orphan sessions or Set-Cookie headers.
                 @session_destroy();
             } else {
+                // SEC-011: Release lock without persisting accidental session mutations on read-only media requests.
                 @session_abort();
             }
-            if (!headers_sent() && function_exists('header_remove')) {
-                @header_remove('Set-Cookie');
-            }
-            return;
         }
 
-        if (!$hasCookie) {
-            // Cookieless read-only guest/pshare media hits must not mint orphan sessions or Set-Cookie headers.
-            @session_destroy();
-            if (!headers_sent() && function_exists('header_remove')) {
-                @header_remove('Set-Cookie');
-            }
-            return;
+        if (!headers_sent() && function_exists('header_remove')) {
+            @header_remove('Set-Cookie');
         }
-
-        @session_write_close();
     }
 
     /**

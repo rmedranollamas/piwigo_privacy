@@ -49,6 +49,8 @@ function pwg_privacy_get_config(bool $refresh = false): PiwigoPrivacy\Config
         $confArr['piwigo_privacy_internal_prefix'] ?? null,
         $confArr['piwigo_privacy_external_upload_prefix'] ?? null,
         $confArr['piwigo_privacy_rewrite_urls'] ?? null,
+        $confArr['piwigo_privacy_allow_whitespaces'] ?? null,
+        $confArr['piwigo_privacy_allow_special_chars'] ?? null,
         $confArr['piwigo_privacy_default_redirect'] ?? null,
         $confArr['piwigo_privacy_default_image'] ?? null,
         $confArr['piwigo_privacy_strip_metadata'] ?? null,
@@ -62,6 +64,8 @@ function pwg_privacy_get_config(bool $refresh = false): PiwigoPrivacy\Config
         $confArr['upload_dir'] ?? null,
         $confArr['data_location'] ?? null,
         $confArr['derivative_dir'] ?? null,
+        $confArr['sync_chars_regex'] ?? null,
+        $confArr['derivatives_strip_metadata_threshold'] ?? null,
         $confArr['guest_access'] ?? null,
         $confArr['show_exif'] ?? null,
         $confArr['enable_formats'] ?? null,
@@ -103,7 +107,7 @@ function pwg_privacy_get_active_tokens(): array
     $auth = null;
     if (isset($_GET['auth'])
         && is_string($_GET['auth'])
-        && preg_match('/^[a-zA-Z0-9]{30}$/', $_GET['auth']) === 1
+        && preg_match(PiwigoPrivacy\Authenticator::AUTH_PARAM_PATTERN, $_GET['auth']) === 1
     ) {
         $auth = $_GET['auth'];
     }
@@ -117,6 +121,7 @@ if (!defined('PWG_PRIVACY_GATEKEEPER')) {
 
     add_event_handler('get_admin_plugin_menu_links', 'pwg_privacy_admin_menu');
     add_event_handler('loc_begin_admin', 'pwg_privacy_loc_begin_admin', 1);
+    add_event_handler('user_init', 'pwg_privacy_on_user_init', 1);
     add_event_handler('init', 'pwg_privacy_on_init', 1);
     add_event_handler('loc_end_section_init', 'pwg_privacy_on_section_init', 30);
     add_event_handler('get_derivative_url', 'pwg_privacy_plugin_replace_derivative_url', $pwgPrivacyPriority);
@@ -150,6 +155,89 @@ function pwg_privacy_gatekeeper_user_init(): void
         if (!$isAdmin) {
             $GLOBALS['pwg_privacy_was_gallery_locked'] = true;
             $conf['gallery_locked'] = false;
+        }
+    }
+}
+
+/**
+ * Case-insensitive check for whether the current entrypoint is Piwigo's action.php (SEC-001, SEC-035).
+ */
+function pwg_privacy_is_action_script(): bool
+{
+    $scriptName = isset($_SERVER['SCRIPT_NAME']) && is_string($_SERVER['SCRIPT_NAME']) ? $_SERVER['SCRIPT_NAME'] : '';
+    $scriptFile = isset($_SERVER['SCRIPT_FILENAME']) && is_string($_SERVER['SCRIPT_FILENAME']) ? $_SERVER['SCRIPT_FILENAME'] : '';
+
+    return strtolower(basename($scriptName)) === 'action.php'
+        || strtolower(basename($scriptFile)) === 'action.php';
+}
+
+/**
+ * Neutralizes action.php's session_cache_limiter('public') headers prior to any exit (SEC-035).
+ */
+function pwg_privacy_neutralize_action_headers(): void
+{
+    PiwigoPrivacy\Authenticator::prepareSessionHeaders();
+    if (!headers_sent()) {
+        if (function_exists('header_remove')) {
+            @header_remove('Expires');
+            @header_remove('Pragma');
+            @header_remove('Set-Cookie');
+        }
+        @header('Cache-Control: private, no-store, no-cache, must-revalidate', true);
+        @header('Vary: Cookie, X-PIWIGO-API');
+        @header('X-Content-Type-Options: nosniff');
+    }
+}
+
+/**
+ * Removes redundant core original_url_protection handlers when privacy or pshare handles delivery (SEC-020).
+ */
+function pwg_privacy_remove_url_protection_handlers(): void
+{
+    if (!function_exists('remove_event_handler')) {
+        return;
+    }
+    if (function_exists('get_src_image_url_protection_handler')) {
+        remove_event_handler('get_src_image_url', 'get_src_image_url_protection_handler');
+    }
+    if (function_exists('get_element_url_protection_handler')) {
+        remove_event_handler('get_element_url', 'get_element_url_protection_handler');
+    }
+}
+
+/**
+ * Early user_init listener (priority 1) on standard Piwigo requests (SEC-001, SEC-035):
+ * - Neutralizes action.php public cache headers before common.inc.php:316 gallery_locked 503 exits
+ * - Rebuilds piwigo_user_cache for non-admins on action.php whenever bypassed, missing, null, or stale
+ */
+function pwg_privacy_on_user_init(): void
+{
+    if (!pwg_privacy_is_action_script()) {
+        return;
+    }
+
+    pwg_privacy_neutralize_action_headers();
+
+    global $user, $page;
+    $isAdmin = function_exists('is_admin') ? (bool) is_admin() : false;
+    if ($isAdmin) {
+        return;
+    }
+
+    $userArr = is_array($user) ? $user : [];
+    $cacheBypassed = is_array($page) && (($page['user_use_cache'] ?? true) === false);
+    $cacheValid = PiwigoPrivacy\Authenticator::isPermissionCacheValid($userArr);
+
+    if (($cacheBypassed || !$cacheValid) && function_exists('build_user')) {
+        $uid = isset($userArr['id']) && is_numeric($userArr['id']) ? (int) $userArr['id'] : 0;
+        if ($uid > 0) {
+            $rebuilt = build_user($uid, true);
+            if ($rebuilt !== []) {
+                $user = $rebuilt;
+                if (PiwigoPrivacy\Authenticator::isPermissionCacheValid($user) && is_array($page)) {
+                    $page['user_use_cache'] = true;
+                }
+            }
         }
     }
 }
@@ -192,61 +280,57 @@ function pwg_privacy_loc_begin_admin(): void
 }
 
 /**
- * Early init hook (SEC-020, SEC-005, ISM-008):
- * - Neutralizes session cache-limiter & public caching on action.php before early exits
- * - Sets Referrer-Policy: same-origin on pshare views
+ * Early init hook (SEC-020, SEC-035, ISM-008):
+ * - Ensures action.php cache headers remain private/no-store
+ * - Sets Referrer-Policy: same-origin on ?auth= and pshare views
  * - Disables redundant core original_url_protection handlers when privacy/pshare handles delivery
  */
 function pwg_privacy_on_init(): void
 {
     global $page;
 
-    $scriptName = isset($_SERVER['SCRIPT_NAME']) && is_string($_SERVER['SCRIPT_NAME']) ? $_SERVER['SCRIPT_NAME'] : '';
-    $scriptFile = isset($_SERVER['SCRIPT_FILENAME']) && is_string($_SERVER['SCRIPT_FILENAME']) ? $_SERVER['SCRIPT_FILENAME'] : '';
-    if (basename($scriptName) === 'action.php' || basename($scriptFile) === 'action.php') {
-        PiwigoPrivacy\Authenticator::prepareSessionHeaders();
-        if (!headers_sent()) {
-            if (function_exists('header_remove')) {
-                @header_remove('Expires');
-                @header_remove('Pragma');
-            }
-            @header('Cache-Control: private, no-store, no-cache, must-revalidate', true);
-            @header('Vary: Cookie, X-PIWIGO-API');
-            @header('X-Content-Type-Options: nosniff');
-        }
+    if (pwg_privacy_is_action_script()) {
+        pwg_privacy_neutralize_action_headers();
     }
 
     $isPshare = is_array($page) && ($page['section'] ?? '') === 'pshare';
-    if ($isPshare && !headers_sent()) {
+    $hasAuthParam = isset($_GET['auth']) && is_string($_GET['auth']) && trim($_GET['auth']) !== '';
+    if (($isPshare || $hasAuthParam) && !headers_sent()) {
         @header('Referrer-Policy: same-origin');
     }
 
     $config = pwg_privacy_get_config();
-    if (($isPshare || $config->rewriteUrls) && function_exists('remove_event_handler')) {
-        if (function_exists('get_src_image_url_protection_handler')) {
-            remove_event_handler('get_src_image_url', 'get_src_image_url_protection_handler');
-        }
-        if (function_exists('get_element_url_protection_handler')) {
-            remove_event_handler('get_element_url', 'get_element_url_protection_handler');
-        }
+    if ($isPshare || $config->rewriteUrls) {
+        pwg_privacy_remove_url_protection_handlers();
     }
 }
 
 /**
- * Releases PHP session lock and marks private cache control on /pshare/<key>/download routes.
+ * Hardens Piwigo-private_share routes at loc_end_section_init priority 30 (before pshare_section_init
+ * runs at priority 50 and exits): sets Referrer-Policy, removes original_url_protection handlers,
+ * and releases session lock + emits private cache/nosniff headers on download routes (SEC-020).
  */
 function pwg_privacy_on_section_init(): void
 {
-    global $page;
+    global $page, $tokens;
 
-    if (!is_array($page) || ($page['section'] ?? '') !== 'pshare') {
+    $isPshareSection = is_array($page) && ($page['section'] ?? '') === 'pshare';
+    $isPshareTokenRoute = is_array($tokens) && isset($tokens[0]) && $tokens[0] === 'pshare';
+    if (!$isPshareSection && !$isPshareTokenRoute) {
         return;
     }
 
+    if (!headers_sent()) {
+        @header('Referrer-Policy: same-origin');
+    }
+    pwg_privacy_remove_url_protection_handlers();
+
     $uri = isset($_SERVER['REQUEST_URI']) && is_string($_SERVER['REQUEST_URI']) ? $_SERVER['REQUEST_URI'] : '';
     $uriPath = parse_url($uri, PHP_URL_PATH);
-    $isDownload = isset($_GET['download'])
-        || (is_string($uriPath) && preg_match('#/download/?$#', $uriPath) === 1);
+    $isDownloadToken = is_array($tokens) && isset($tokens[2]) && $tokens[2] === 'download';
+    $isDownload = $isDownloadToken
+        || isset($_GET['download'])
+        || (is_string($uriPath) && preg_match('#/download(?:/f\d+)?/?$#', $uriPath) === 1);
 
     if ($isDownload) {
         PiwigoPrivacy\Authenticator::releaseSessionLock(false, null);
@@ -257,18 +341,22 @@ function pwg_privacy_on_section_init(): void
             }
             @header('Cache-Control: private, no-store, no-cache, must-revalidate', true);
             @header('Vary: Cookie, X-PIWIGO-API');
+            @header('X-Content-Type-Options: nosniff');
         }
     }
 }
 
 /**
- * Replaces Cache-Control: public in core action.php, enforces HD restrictions on
- * representatives/formats via AccessVerifier, and delegates local delivery directly
- * to MediaResponder in both MODE_NGINX and MODE_PHP.
+ * Hardens Piwigo core action.php downloads with full get.php security parity:
+ * - Verifies user_cache integrity, status, allowlist, and privacy level (SEC-001)
+ * - Enforces enabled_high on part=f, high-res part=r, and part=e against largest enabled size (SEC-005, SEC-019)
+ * - Fails closed on local containment/symlink escapes and missing files without core @readfile fallback (SEC-002)
+ * - Applies EXIF/GPS/IPTC metadata stripping for non-HD part=e and high-res part=r downloads (SEC-003)
+ * - Delegates local delivery directly to MediaResponder in both MODE_NGINX and MODE_PHP
  */
 function pwg_privacy_harden_action_download(): void
 {
-    global $file, $element_info, $user;
+    global $file, $element_info, $user, $page;
 
     PiwigoPrivacy\Authenticator::releaseSessionLock();
 
@@ -281,89 +369,172 @@ function pwg_privacy_harden_action_download(): void
     $rootPath = defined('PHPWG_ROOT_PATH') ? (string) constant('PHPWG_ROOT_PATH') : './';
     $responder = new PiwigoPrivacy\MediaResponder();
     $absoluteRootUrl = PiwigoPrivacy\RequestParser::resolveBasePath($_SERVER, $config);
+    if ($config->basePath === null && function_exists('get_absolute_root_url')) {
+        $pwgAbs = (string) get_absolute_root_url(false);
+        if ($pwgAbs !== '' && preg_match('#/plugins/[^/]+/$#', $pwgAbs) !== 1) {
+            $parsedPath = parse_url($pwgAbs, PHP_URL_PATH);
+            $absoluteRootUrl = (is_string($parsedPath) && $parsedPath !== '')
+                ? '/' . ltrim(rtrim($parsedPath, '/') . '/', '/')
+                : '/';
+        }
+    }
 
-    $isAdmin = function_exists('is_admin') ? (bool) is_admin() : false;
+    $method = isset($_SERVER['REQUEST_METHOD']) && is_string($_SERVER['REQUEST_METHOD']) && trim($_SERVER['REQUEST_METHOD']) !== ''
+        ? strtoupper(trim($_SERVER['REQUEST_METHOD']))
+        : 'GET';
+
     $userArr = is_array($user) ? $user : [];
-    $enabledHigh = $isAdmin || PiwigoPrivacy\AccessVerifier::isHighResEnabled($userArr);
+    $principal = PiwigoPrivacy\AccessVerifier::principalFromUserArray($userArr);
+    $denyStatus = $principal->denyStatusCode();
+
+    /** @var array<string, mixed>|null $elementInfoMap */
+    $elementInfoMap = null;
+    if (is_array($element_info)) {
+        $elementInfoMap = [];
+        foreach ($element_info as $k => $v) {
+            if (is_string($k)) {
+                $elementInfoMap[$k] = $v;
+            }
+        }
+    }
+
     $part = isset($_GET['part']) && is_string($_GET['part']) ? $_GET['part'] : '';
     $parentDir = is_string($file) ? basename(dirname($file)) : '';
     $hasFormatParam = isset($_GET['format']);
-    $denyStatus = (function_exists('is_a_guest') && is_a_guest()) ? 401 : 403;
 
     try {
+        // SEC-001: Fail closed for non-admins if user_cache was bypassed/stale/null, allowlist is empty,
+        // or requested element exceeds principal privacy level / per-image ACL.
+        if (!$principal->isAdmin) {
+            $globalUseCache = is_array($page) ? ($page['user_use_cache'] ?? true) : true;
+            if ($globalUseCache === false || !$principal->permissionCacheVerified) {
+                throw new PiwigoPrivacy\HttpException($denyStatus, 'User permission cache unavailable');
+            }
+            if (!$principal->statusAuthorized || (!$config->guestAccess && $principal->isGuest)) {
+                throw new PiwigoPrivacy\HttpException($denyStatus, 'Guest access disabled');
+            }
+            if ($principal->hasEmptyAllowlist()) {
+                throw new PiwigoPrivacy\HttpException($denyStatus, 'Access Denied');
+            }
+            if ($elementInfoMap !== null) {
+                $imageLevel = isset($elementInfoMap['level']) && is_numeric($elementInfoMap['level'])
+                    ? (int) $elementInfoMap['level']
+                    : 0;
+                if ($imageLevel > $principal->level) {
+                    throw new PiwigoPrivacy\HttpException($denyStatus, 'Access Denied');
+                }
+                $imageId = isset($elementInfoMap['id']) && is_numeric($elementInfoMap['id'])
+                    ? (int) $elementInfoMap['id']
+                    : 0;
+                if ($imageId > 0) {
+                    $accessIds = PiwigoPrivacy\AuthenticatedPrincipal::parsePositiveIntList($principal->imageAccessList);
+                    if (strtoupper(trim($principal->imageAccessType)) !== 'NOT IN') {
+                        if (!in_array($imageId, $accessIds, true)) {
+                            throw new PiwigoPrivacy\HttpException($denyStatus, 'Access Denied');
+                        }
+                    } elseif ($accessIds !== [] && in_array($imageId, $accessIds, true)) {
+                        throw new PiwigoPrivacy\HttpException($denyStatus, 'Access Denied');
+                    }
+                }
+            }
+        }
+
         PiwigoPrivacy\AccessVerifier::assertActionDownloadResolutionPermitted(
-            $enabledHigh,
+            $principal->enabledHigh,
             $part,
             $parentDir,
             $hasFormatParam,
-            is_array($element_info) ? $element_info : null,
-            $denyStatus
+            $elementInfoMap,
+            $denyStatus,
+            $rootPath
         );
-    } catch (PiwigoPrivacy\HttpException $e) {
-        $method = isset($_SERVER['REQUEST_METHOD']) && is_string($_SERVER['REQUEST_METHOD'])
-            ? strtoupper($_SERVER['REQUEST_METHOD'])
-            : 'GET';
-        $responder->sendError($e, $config, $absoluteRootUrl, $method);
-        if (!defined('PWG_PRIVACY_TESTING')) {
-            exit();
+
+        // Preserve intentional early pass-through for remote URLs (and empty/non-string $file).
+        if (!is_string($file)
+            || $file === ''
+            || (function_exists('url_is_remote') && url_is_remote($file))
+            || PiwigoPrivacy\PathAndUrlPolicy::isExternalOrSchemeUrl($file)
+        ) {
+            if (!headers_sent()) {
+                $ext = is_string($file) ? PiwigoPrivacy\PathAndUrlPolicy::extension($file) : '';
+                @header('Cache-Control: private, no-store, no-cache, must-revalidate', true);
+                @header('Vary: Cookie, X-PIWIGO-API');
+                @header('X-Content-Type-Options: nosniff');
+                @header('Cross-Origin-Resource-Policy: ' . $config->corp);
+                @header('Referrer-Policy: same-origin');
+                if (in_array($ext, [
+                    'svg', 'svgz', 'html', 'htm', 'xhtml', 'xht', 'shtml',
+                    'xml', 'xsl', 'xslt', 'mathml', 'rdf', 'mht', 'mhtml', 'swf', 'pdf',
+                ], true)) {
+                    @header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; sandbox");
+                }
+            }
+            return;
         }
-        return;
-    }
 
-    $ext = is_string($file) ? PiwigoPrivacy\PathAndUrlPolicy::extension($file) : '';
-    if (!headers_sent()) {
-        @header('Cache-Control: private, no-store, no-cache, must-revalidate', true);
-        @header('Vary: Cookie, X-PIWIGO-API');
-        @header('X-Content-Type-Options: nosniff');
-        @header('Cross-Origin-Resource-Policy: ' . $config->corp);
-        @header('Referrer-Policy: same-origin');
-        if (in_array($ext, ['svg', 'svgz', 'html', 'htm', 'xml', 'pdf'], true)) {
-            @header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; sandbox");
+        // SEC-002: Fail closed on symlink containment escapes or missing local files (never fall back to core @readfile).
+        $relPath = pwg_privacy_resolve_action_rel_path($file, $rootPath, $config);
+
+        $isFormat = ($part === 'f' || $parentDir === 'pwg_format' || $hasFormatParam);
+        $allowedExts = $isFormat
+            ? array_values(array_unique(array_merge($config->formatExt, $config->fileExt)))
+            : null;
+
+        $serveRelPath = $relPath;
+        $strippedDeriv = !$isFormat
+            ? PiwigoPrivacy\AccessVerifier::buildActionStrippedDerivative(
+                $principal,
+                $part,
+                $parentDir,
+                $elementInfoMap,
+                $relPath,
+                $rootPath,
+                $config
+            )
+            : null;
+
+        if ($strippedDeriv !== null) {
+            // SEC-003: Materialize and serve metadata-stripped cache copy for non-HD part=e / high-res part=r.
+            PiwigoPrivacy\DerivativeGenerator::ensureImageLibraryLoaded($rootPath);
+            $strippedResult = PiwigoPrivacy\DerivativeGenerator::ensureStrippedOriginal(
+                $strippedDeriv,
+                $elementInfoMap ?? [],
+                $rootPath,
+                $config
+            );
+            $serveRelPath = $strippedResult->relPath;
         }
-    }
 
-    if (!is_string($file)
-        || $file === ''
-        || (function_exists('url_is_remote') && url_is_remote($file))
-        || PiwigoPrivacy\PathAndUrlPolicy::isExternalOrSchemeUrl($file)
-    ) {
-        return;
-    }
+        $downloadName = null;
+        $forceAttachment = isset($_GET['download']);
+        if ($forceAttachment) {
+            $downloadName = $elementInfoMap !== null && isset($elementInfoMap['file']) && is_string($elementInfoMap['file'])
+                ? htmlspecialchars_decode($elementInfoMap['file'])
+                : basename($relPath);
+        } elseif ($strippedDeriv !== null) {
+            $downloadName = basename($relPath);
+        }
 
-    $relPath = pwg_privacy_resolve_action_rel_path($file, $rootPath, $config);
-    if ($relPath === null) {
-        return;
-    }
-
-    $isFormat = ($part === 'f' || $parentDir === 'pwg_format' || $hasFormatParam);
-    $allowedExts = $isFormat
-        ? array_values(array_unique(array_merge($config->formatExt, $config->fileExt)))
-        : null;
-
-    $downloadName = null;
-    $forceAttachment = isset($_GET['download']);
-    if ($forceAttachment) {
-        $downloadName = is_array($element_info) && isset($element_info['file']) && is_string($element_info['file'])
-            ? htmlspecialchars_decode($element_info['file'])
-            : basename($relPath);
-    }
-
-    try {
         $responder->serveFile(
-            $relPath,
+            $serveRelPath,
             $rootPath,
             $config,
             $_SERVER,
             true,
             $allowedExts,
             $downloadName,
-            $forceAttachment
+            $forceAttachment,
+            $method
         );
     } catch (PiwigoPrivacy\HttpException $e) {
-        $method = isset($_SERVER['REQUEST_METHOD']) && is_string($_SERVER['REQUEST_METHOD'])
-            ? strtoupper($_SERVER['REQUEST_METHOD'])
-            : 'GET';
         $responder->sendError($e, $config, $absoluteRootUrl, $method);
+    } catch (\Throwable) {
+        $responder->sendError(
+            new PiwigoPrivacy\HttpException(500, 'Internal Server Error'),
+            $config,
+            $absoluteRootUrl,
+            $method
+        );
     }
 
     if (!defined('PWG_PRIVACY_TESTING')) {
@@ -373,19 +544,18 @@ function pwg_privacy_harden_action_download(): void
 
 /**
  * Resolves a verified local $file path inside PHPWG_ROOT_PATH or custom upload_dir to a gallery-relative path.
+ * Fails closed with HttpException (403/404) on symlink escape, missing file, or unmapped root (SEC-002).
+ *
+ * @throws PiwigoPrivacy\HttpException
  */
-function pwg_privacy_resolve_action_rel_path(string $file, string $rootPath, PiwigoPrivacy\Config $config): ?string
+function pwg_privacy_resolve_action_rel_path(string $file, string $rootPath, PiwigoPrivacy\Config $config): string
 {
     $allowedRoots = $config->getAllowedRealBaseDirs($rootPath, includeDerivativeDir: false, includeThemesAndPlugins: false);
     if ($allowedRoots === []) {
-        return null;
+        throw new PiwigoPrivacy\HttpException(403, 'Access Denied');
     }
 
-    try {
-        $realFile = PiwigoPrivacy\PathAndUrlPolicy::assertRealFileContained($file, $allowedRoots);
-    } catch (PiwigoPrivacy\HttpException) {
-        return null;
-    }
+    $realFile = PiwigoPrivacy\PathAndUrlPolicy::assertRealFileContained($file, $allowedRoots);
 
     $realRoot = @realpath($rootPath);
     if ($realRoot !== false) {
@@ -407,7 +577,7 @@ function pwg_privacy_resolve_action_rel_path(string $file, string $rootPath, Piw
         }
     }
 
-    return null;
+    throw new PiwigoPrivacy\HttpException(403, 'Access Denied');
 }
 
 /**

@@ -15,8 +15,8 @@ define('CATEGORIES_TABLE', 'piwigo_categories');
 define('IMAGE_CATEGORY_TABLE', 'piwigo_image_category');
 define('IMAGE_FORMAT_TABLE', 'piwigo_image_format');
 define('PSHARE_KEYS_TABLE', 'piwigo_pshare_keys');
-define('ACCESS_GUEST', 0);
-define('ACCESS_ADMINISTRATOR', 4);
+define('ACCESS_GUEST', 1);
+define('ACCESS_ADMINISTRATOR', 3);
 define('EVENT_HANDLER_PRIORITY_NEUTRAL', 50);
 define('PHPWG_ROOT_PATH', './');
 
@@ -140,6 +140,7 @@ require_once __DIR__ . '/../maintain.class.php';
 
 Assert::count(0, $page['errors']);
 Assert::false(class_exists('SrcImageProxy', false));
+Assert::true(isset($pwg_event_handlers['user_init'][1]));
 Assert::true(isset($pwg_event_handlers['loc_action_before_http_headers']));
 Assert::true(isset($pwg_event_handlers['get_derivative_url'][30]));
 Assert::true(isset($pwg_event_handlers['get_src_image_url'][30]));
@@ -368,29 +369,74 @@ FrontController::handle(
 );
 Assert::contains('X-Accel-Redirect: /_pwg_priv/upload/2026/11/16/pwg_format/secret.dng', $capturedFmt['headers']);
 
-// 6. ISM-5.2: pwg_privacy_harden_action_download() enforces enabled_high on action.php part=f and high-res TIFF part=r.
+// 6. ISM-5.2, SEC-001, SEC-002: pwg_privacy_harden_action_download() enforces enabled_high, cold-cache fail-closed,
+// and symlink containment exit WITHOUT falling through to core action.php ("LEAKED" must NEVER appear).
 $mainIncPath = realpath(__DIR__ . '/../main.inc.php');
+$runE2eSub = static function (string $snippet): string {
+    $script = tempnam(sys_get_temp_dir(), 'pwg_e2e_sub_');
+    Assert::type('string', $script);
+    file_put_contents($script, "<?php\n" . $snippet);
+    try {
+        $cmd = [PHP_BINARY];
+        $covOut = getenv('PWG_COV_OUT_DIR');
+        $covPrepend = getenv('PWG_COV_PREPEND');
+        if (is_string($covOut) && $covOut !== '' && is_string($covPrepend) && is_file($covPrepend)) {
+            $cmd[] = '-d';
+            $cmd[] = 'pcov.enabled=1';
+            $cmd[] = '-d';
+            $cmd[] = 'pcov.directory=' . realpath(__DIR__ . '/..');
+            $cmd[] = '-d';
+            $cmd[] = 'auto_prepend_file=' . $covPrepend;
+        }
+        $cmd[] = $script;
+        $proc = proc_open($cmd, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, null, $_ENV);
+        Assert::type('resource', $proc);
+        $out = (string) stream_get_contents($pipes[1]);
+        $err = (string) stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        $rc = proc_close($proc);
+        Assert::same(0, $rc, $err);
+        return $out;
+    } finally {
+        @unlink($script);
+    }
+};
+
 foreach (['f', 'r'] as $part) {
     $snippet = 'define("PHPWG_ROOT_PATH","./"); define("EVENT_HANDLER_PRIORITY_NEUTRAL",50); define("IMG_XXLARGE","xxlarge"); '
         . '$conf=["piwigo_privacy_redirect_header"=>"X-Accel-Redirect"]; '
         . 'function add_event_handler($e,$f,$p=50){} function get_root_url(){return "./";} '
         . 'function is_admin(){return false;} function is_a_guest(){return false;} '
         . 'function get_boolean($v){return $v==="true"||$v===true;} '
-        . 'final class SrcImage { public function __construct(public array $i){} } '
+        . 'final class SrcImage { public function __construct(public array $i){} public function is_original(){return 0;} } '
         . 'final class DerivativeImage { public static function get_one($t,$s){return new self();} public function same_as_source(){return false;} } '
         . 'require ' . var_export($mainIncPath, true) . '; '
-        . '$user=["id"=>5,"enabled_high"=>"false"]; '
-        . '$element_info=["id"=>1,"path"=>"./upload/2026/scan.tif","file"=>"scan.tif"]; '
+        . '$user=["id"=>5,"level"=>4,"enabled_high"=>"false","forbidden_categories"=>""]; '
+        . '$page=["user_use_cache"=>true]; '
+        . '$element_info=["id"=>1,"path"=>"./upload/2026/scan.tif","file"=>"scan.tif","level"=>0]; '
         . '$_GET["part"]=' . var_export($part, true) . '; '
         . '$file=' . var_export($part === 'f' ? './upload/2026/pwg_format/scan.dng' : './upload/2026/pwg_representative/scan.png', true) . '; '
         . 'pwg_privacy_harden_action_download(); echo "LEAKED";';
-    $proc = proc_open([PHP_BINARY, '-r', $snippet], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
-    Assert::type('resource', $proc);
-    $out = stream_get_contents($pipes[1]);
-    $err = stream_get_contents($pipes[2]);
-    fclose($pipes[1]);
-    fclose($pipes[2]);
-    $rc = proc_close($proc);
-    Assert::same(0, $rc, $err);
-    Assert::same('Forbidden', $out);
+    Assert::same('Forbidden', $runE2eSub($snippet));
 }
+
+// SEC-002 subprocess (no PWG_PRIVACY_TESTING): escaping symlink exits immediately with 403 Forbidden (never core @readfile fallback).
+$outsideFile = sys_get_temp_dir() . '/pwg_e2e_outside_' . bin2hex(random_bytes(4)) . '.txt';
+file_put_contents($outsideFile, 'SECRET_OUTSIDE_FILE');
+$escapeLink = $root . '/upload/2026/11/16/escape.jpg';
+symlink($outsideFile, $escapeLink);
+$symSnippet = 'define("PHPWG_ROOT_PATH",' . var_export($root . '/', true) . '); define("EVENT_HANDLER_PRIORITY_NEUTRAL",50); '
+    . '$conf=["piwigo_privacy_mode"=>"php"]; '
+    . 'function add_event_handler($e,$f,$p=50){} function get_root_url(){return "./";} '
+    . 'function is_admin(){return true;} function is_a_guest(){return false;} '
+    . 'require ' . var_export($mainIncPath, true) . '; '
+    . '$user=["id"=>1,"level"=>8,"enabled_high"=>"true","forbidden_categories"=>""]; '
+    . '$element_info=["id"=>6,"path"=>"./upload/2026/11/16/escape.jpg","file"=>"escape.jpg","level"=>0]; '
+    . '$_GET["part"]="e"; '
+    . '$file=' . var_export($escapeLink, true) . '; '
+    . 'pwg_privacy_harden_action_download(); echo "LEAKED";';
+$symOut = $runE2eSub($symSnippet);
+@unlink($outsideFile);
+Assert::same('Forbidden', $symOut);
+
