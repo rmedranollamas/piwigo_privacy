@@ -6,7 +6,7 @@
   {if $PWG_PRIVACY_IS_PHP_MODE}
   <div class="warnings" style="background:#fff4e5; border-left:4px solid #d97706; padding:12px 16px; margin-bottom:16px;">
     <strong>Standalone PHP Streaming Mode Active:</strong> <code>$conf['piwigo_privacy_redirect_header']</code> is not set to <code>'X-Accel-Redirect'</code>.
-    All access controls and private cache headers remain enforced by PHP, but video/image streaming uses PHP-FPM workers and direct web-server perimeter protection must still block unauthenticated requests to <code>/upload/</code>, <code>/galleries/</code>, and <code>/_data/i/</code>.
+    All access controls and private cache headers remain enforced by PHP, but video/image streaming uses PHP-FPM workers and direct web-server perimeter protection must still block unauthenticated requests to <code>/upload/</code>, <code>/galleries/</code>, <code>/_data/i/</code>, <code>/i.php</code>, and <code>/i</code>.
     For zero-copy Nginx delivery, configure <code>$conf['piwigo_privacy_redirect_header'] = 'X-Accel-Redirect';</code> alongside the hardened rules in <code>piwigo-nginx-site</code>.
   </div>
   {/if}
@@ -61,11 +61,13 @@
 
   <fieldset style="margin-top:20px;">
     <legend>Web Server Perimeter &amp; Delivery Self-Check</legend>
-    <p>Runs both anonymous <code>fetch()</code> probes (<code>credentials: 'omit'</code>) to verify leaks are blocked and an authenticated probe (<code>credentials: 'same-origin'</code>) to verify <code>get.php</code> is active.</p>
+    <p>Runs anonymous <code>fetch()</code> probes (<code>credentials: 'omit'</code>) to verify leaks are blocked and an authenticated probe (<code>credentials: 'same-origin'</code>) to verify <code>get.php</code> is active with private security headers.</p>
     <p>
       <button type="button" id="pwg-privacy-run-probes" class="buttonLike"
         data-root="{$PWG_PRIVACY_ROOT_URL|escape:'html'}"
-        data-plugin-dir="{$PWG_PRIVACY_PLUGIN_DIR|escape:'html'}">Run Perimeter Check</button>
+        data-plugin-dir="{$PWG_PRIVACY_PLUGIN_DIR|escape:'html'}"
+        data-internal-prefix="{$PWG_PRIVACY_INTERNAL_PREFIX|escape:'html'}"
+        data-default-redirect="{if $PWG_PRIVACY_DEFAULT_REDIRECT}1{else}0{/if}">Run Perimeter Check</button>
     </p>
     <div id="pwg-privacy-probe-results"></div>
   </fieldset>
@@ -78,16 +80,25 @@
   if (!btn || !out) return;
   const root = btn.getAttribute('data-root') || '/';
   const pluginDir = encodeURIComponent(btn.getAttribute('data-plugin-dir') || 'piwigo_privacy');
+  const rawInternalPrefix = btn.getAttribute('data-internal-prefix') || '/_pwg_priv/';
+  const internalPrefix = (rawInternalPrefix.startsWith('/') && !rawInternalPrefix.startsWith('//')
+    ? rawInternalPrefix
+    : '/_pwg_priv/').replace(/\/+$/, '') + '/';
+  const defaultRedirect = btn.getAttribute('data-default-redirect') === '1';
 
   const probes = [
     { label: 'Database config blocked (/local/config/database.inc.php)', path: 'local/config/database.inc.php', allowedStatuses: [403], credentials: 'omit' },
     { label: 'Private logs directory blocked (/_data/logs/)', path: '_data/logs/', allowedStatuses: [403], credentials: 'omit' },
     { label: 'PATH_INFO PHP execution blocked (/admin/include/functions.php/info)', path: 'admin/include/functions.php/info', allowedStatuses: [403, 404], credentials: 'omit' },
     { label: 'Plugin Nginx sample blocked (/plugins/' + pluginDir + '/piwigo-nginx-site)', path: 'plugins/' + pluginDir + '/piwigo-nginx-site', allowedStatuses: [403], credentials: 'omit' },
-    { label: 'Raw get.php rejects missing parameters (/plugins/' + pluginDir + '/get.php)', path: 'plugins/' + pluginDir + '/get.php', allowedStatuses: [400], credentials: 'omit' },
-    { label: 'Direct /upload/ intercepted by get.php for guests', path: 'upload/nonexistent-probe.jpg', allowedStatuses: [401, 403], allowRedirect: true, credentials: 'omit' },
-    { label: 'Unauthenticated /i.php intercepted by get.php for guests', path: 'i.php?/upload/nonexistent-probe-th.jpg', allowedStatuses: [401, 403], allowRedirect: true, credentials: 'omit' },
-    { label: 'Authenticated /upload/ routed through active get.php (not 503 inactive, private headers)', path: 'upload/nonexistent-probe.jpg', allowedStatuses: [404], credentials: 'same-origin', requirePrivateHeaders: true }
+    { label: 'Plugin include directory blocked (/plugins/' + pluginDir + '/include/Config.php)', path: 'plugins/' + pluginDir + '/include/Config.php', allowedStatuses: [403], credentials: 'omit' },
+    { label: 'Raw get.php rejects missing parameters (/plugins/' + pluginDir + '/get.php)', path: 'plugins/' + pluginDir + '/get.php', allowedStatuses: [400], credentials: 'omit', requirePrivateHeaders: true },
+    { label: 'Internal X-Accel-Redirect prefix unreachable (' + internalPrefix + 'upload/probe.jpg)', url: internalPrefix + 'upload/probe.jpg', allowedStatuses: [404], credentials: 'omit' },
+    { label: 'Direct /upload/ intercepted by get.php for guests', path: 'upload/nonexistent-probe.jpg', allowedStatuses: [401, 403], allowRedirect: defaultRedirect, credentials: 'omit' },
+    { label: 'Direct /galleries/ intercepted by get.php for guests', path: 'galleries/nonexistent-probe.jpg', allowedStatuses: [401, 403], allowRedirect: defaultRedirect, credentials: 'omit' },
+    { label: 'Cached derivatives /_data/i/ intercepted by get.php for guests', path: '_data/i/upload/nonexistent-probe-th.jpg', allowedStatuses: [401, 403], allowRedirect: defaultRedirect, credentials: 'omit' },
+    { label: 'Unauthenticated /i.php intercepted by get.php for guests', path: 'i.php?/upload/nonexistent-probe-th.jpg', allowedStatuses: [401, 403], allowRedirect: defaultRedirect, credentials: 'omit' },
+    { label: 'Authenticated /upload/ routed through active get.php (403 denial, private + Vary headers)', path: 'upload/nonexistent-probe.jpg', allowedStatuses: [403], allowRedirect: defaultRedirect, credentials: 'same-origin', requirePrivateHeaders: true }
   ];
 
   btn.addEventListener('click', async function () {
@@ -100,13 +111,15 @@
       const li = document.createElement('li');
       li.style.padding = '4px 0';
       try {
-        const res = await fetch(root + p.path, { method: 'GET', credentials: p.credentials, redirect: 'manual' });
+        const targetUrl = p.url ? p.url : (root + p.path);
+        const res = await fetch(targetUrl, { method: 'GET', credentials: p.credentials, redirect: 'manual' });
         const isOpaqueRedirect = res.type === 'opaqueredirect';
         let passed = (p.allowRedirect && isOpaqueRedirect) || p.allowedStatuses.includes(res.status);
-        if (passed && p.requirePrivateHeaders) {
+        if (passed && p.requirePrivateHeaders && !isOpaqueRedirect) {
           const cc = (res.headers.get('Cache-Control') || '').toLowerCase();
-          const nosniff = (res.headers.get('X-Content-Type-Options') || '').toLowerCase();
-          if (!cc.includes('private') || nosniff !== 'nosniff') {
+          const vary = (res.headers.get('Vary') || '').toLowerCase();
+          const nosniff = (res.headers.get('X-Content-Type-Options') || '').toLowerCase().trim();
+          if (!cc.includes('private') || !vary.includes('x-piwigo-api') || nosniff !== 'nosniff') {
             passed = false;
           }
         }

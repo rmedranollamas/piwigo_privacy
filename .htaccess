@@ -1,0 +1,12 @@
+# Deny direct web access to all files in the plugin root except get.php and default.png
+# (mirrors piwigo-nginx-site plugin lockdown). Requires AllowOverride Limit (or AuthConfig).
+# Subdirectories include/ and tests/ enforce unconditional deny-all in their own .htaccess files.
+<FilesMatch "^(?!(?:get\.php|default\.png)$).*$">
+    <IfModule mod_authz_core.c>
+        Require all denied
+    </IfModule>
+    <IfModule !mod_authz_core.c>
+        Order deny,allow
+        Deny from all
+    </IfModule>
+</FilesMatch>
