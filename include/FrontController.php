@@ -67,11 +67,24 @@ final class FrontController
         });
 
         try {
-            $principal = Authenticator::authenticate($server, $user, $statelessAuthKey, $hadSessionCookie);
+            try {
+                $principal = Authenticator::authenticate($server, $user, $statelessAuthKey, $hadSessionCookie);
+            } catch (HttpException $e) {
+                // SEC-033: Emit uniform 503 during maintenance lockout so callers cannot probe key validity.
+                if ($config->galleryLocked) {
+                    throw new HttpException(503, 'Gallery is locked for maintenance');
+                }
+                throw $e;
+            }
+
             Authenticator::releaseSessionLock(
                 $statelessAuthKey !== null || (isset($server['HTTP_X_PIWIGO_API']) && is_string($server['HTTP_X_PIWIGO_API']) && trim($server['HTTP_X_PIWIGO_API']) !== ''),
                 $hadSessionCookie
             );
+
+            if ($config->galleryLocked && !$principal->isAdmin) {
+                throw new HttpException(503, 'Gallery is locked for maintenance');
+            }
 
             $parsedRequest = RequestParser::parse($server, $config);
             $shutdownState->isAjaxLoad = $parsedRequest->ajaxload;
@@ -95,7 +108,7 @@ final class FrontController
                     $imageFactory
                 );
 
-                AccessVerifier::assertDerivativeFallbackPermitted($media, $result);
+                AccessVerifier::assertDerivativeFallbackPermitted($media, $result, $principal->denyStatusCode());
 
                 if ($parsedRequest->ajaxload) {
                     $ajaxUrl = self::buildAjaxDerivativeUrl(
@@ -207,8 +220,12 @@ final class FrontController
             : 0;
 
         if ($config->rewriteUrls && $config->mode === Config::MODE_PHP && $elementId > 0) {
-            // Let UrlRewriter::modifyUrl encode into get.php?img_id=...&file=... cleanly.
-            $ajaxUrl = UrlRewriter::modifyUrl($prefix . $relNoDot, $elementId, $config, $absoluteRootUrl);
+            // SEC-036: Build get.php?img_id=...&file=... directly so filenames containing '#' or '?'
+            // are encoded cleanly once without fragment-splitting or double percent-encoding.
+            $ajaxUrl = $prefix
+                . 'plugins/' . rawurlencode($config->pluginDirName)
+                . '/get.php?img_id=' . $elementId
+                . '&file=' . rawurlencode($relNoDot);
         } else {
             $ajaxUrl = $prefix . PathAndUrlPolicy::encodePathSegments($relNoDot);
             if ($config->rewriteUrls && $elementId > 0) {
@@ -217,14 +234,21 @@ final class FrontController
         }
 
         if ($parsedRequest->cacheBusterValue !== null && $parsedRequest->cacheBusterValue !== '') {
-            $sep = str_contains($ajaxUrl, '?') ? '&' : '?';
-            $ajaxUrl .= $sep . 'b=' . rawurlencode($parsedRequest->cacheBusterValue);
+            $bVal = rawurlencode($parsedRequest->cacheBusterValue);
+            $ajaxUrl = PathAndUrlPolicy::withPreservedFragment(
+                $ajaxUrl,
+                static fn (string $coreUrl): string => $coreUrl . (str_contains($coreUrl, '?') ? '&' : '?') . 'b=' . $bVal
+            );
         }
         if ($media->grantedViaPshare && $parsedRequest->pshareKey !== null) {
             $ajaxUrl = UrlRewriter::appendPshareToken($ajaxUrl, $parsedRequest->pshareKey);
         }
+        // SEC-012: Never reflect API keys; allow only strict 30-char alphanumeric notification ?auth= tokens.
         $authToken = $statelessAuthKey ?? $parsedRequest->authKey;
-        if ($media->grantedViaAuthKey && $authToken !== null && $authToken !== '') {
+        if ($media->grantedViaAuthKey
+            && $authToken !== null
+            && preg_match(Authenticator::AUTH_PARAM_PATTERN, $authToken) === 1
+        ) {
             $ajaxUrl = UrlRewriter::appendAuthToken($ajaxUrl, $authToken);
         }
 
@@ -247,7 +271,7 @@ final class FrontController
         $payload = $e->statusCode . ' ' . $safeMsg;
         if ($config->debug) {
             $uri = isset($server['REQUEST_URI']) && is_string($server['REQUEST_URI'])
-                ? str_replace(["\r", "\n"], ' ', $server['REQUEST_URI'])
+                ? self::redactSensitiveQueryTokens(str_replace(["\r", "\n"], ' ', $server['REQUEST_URI']))
                 : '-';
             $payload .= ' uri=' . $uri;
         }
@@ -257,5 +281,23 @@ final class FrontController
         } else {
             error_log('piwigo_privacy ' . $payload . ' ip=' . $remote);
         }
+    }
+
+    /**
+     * Redacts ?auth= and ?pshare= bearer tokens (both raw and percent-encoded inner query forms) before logging (SEC-024).
+     */
+    private static function redactSensitiveQueryTokens(string $uri): string
+    {
+        $redacted = (string) preg_replace(
+            '/([?&]|&amp;)(auth|pshare)=[^&#\s]*/i',
+            '$1$2=[REDACTED]',
+            $uri
+        );
+
+        return (string) preg_replace(
+            '/(%(?:3f|26))(auth|pshare)%3d[^&#%\s]*(?:%(?!26|23)[0-9a-f]{2}[^&#%\s]*)*/i',
+            '$1$2%3D[REDACTED]',
+            $redacted
+        );
     }
 }

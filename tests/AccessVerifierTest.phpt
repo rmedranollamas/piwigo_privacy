@@ -99,6 +99,8 @@ function get_sql_condition_FandF(array $fields, ?string $prefix = null): string
     }
     return $parts === [] ? '' : ($prefix ?? '') . ' (' . implode(' AND ', $parts) . ')';
 }
+$GLOBALS['mock_state']['last_pshare_sql'] = '';
+
 function pwg_query(string $sql): MockDbResult
 {
     $st = $GLOBALS['mock_state'];
@@ -125,9 +127,10 @@ function pwg_query(string $sql): MockDbResult
         preg_match('/WHERE path IN \(([^)]+)\)/', $sql, $m);
         preg_match_all("/'((?:\\\\'|[^'])*)'/", $m[1], $vals);
         $targets = array_map('stripslashes', $vals[1]);
+        $targetsLower = array_map('strtolower', $targets);
         $matched = [];
         foreach ($st['images'] as $row) {
-            if (in_array($row['path'], $targets, true)) {
+            if (in_array(strtolower($row['path']), $targetsLower, true)) {
                 $matched[] = $row;
             }
         }
@@ -139,7 +142,8 @@ function pwg_query(string $sql): MockDbResult
         $matched = [];
         foreach ($st['images'] as $row) {
             foreach ($prefixes as $pref) {
-                if (str_starts_with($row['path'], $pref)) {
+                // Emulate MySQL utf8mb4_unicode_ci case-insensitive LIKE collation to catch SEC-004 regressions!
+                if (stripos($row['path'], $pref) === 0) {
                     $matched[] = $row;
                     break;
                 }
@@ -159,6 +163,7 @@ function pwg_query(string $sql): MockDbResult
         return new MockDbResult($rows);
     }
     if (str_contains($sql, 'FROM `' . PSHARE_KEYS_TABLE . '`')) {
+        $GLOBALS['mock_state']['last_pshare_sql'] = $sql;
         preg_match('/image_id = (\d+)/', $sql, $m);
         $imgId = (int) ($m[1] ?? 0);
         $rows = [];
@@ -178,6 +183,17 @@ function pwg_query(string $sql): MockDbResult
         }
         $forbidden = array_filter(array_map('trim', explode(',', (string) $st['user']['forbidden_categories'])), static fn ($v) => $v !== '');
         $forbiddenInts = array_map('intval', $forbidden);
+        // Also apply explicit SQL ic.category_id NOT IN (...) clauses generated from $principal (SEC-010)!
+        if (preg_match_all('/ic\.category_id NOT IN \(([^)]+)\)/', $sql, $sqlCatMatches) > 0) {
+            foreach ($sqlCatMatches[1] as $csv) {
+                foreach (explode(',', $csv) as $cidStr) {
+                    $cidVal = (int) trim($cidStr);
+                    if ($cidVal > 0 && !in_array($cidVal, $forbiddenInts, true)) {
+                        $forbiddenInts[] = $cidVal;
+                    }
+                }
+            }
+        }
         $forbiddenImages = $st['user']['image_access_list'] !== ''
             ? array_map('intval', explode(',', (string) $st['user']['image_access_list']))
             : [];
@@ -948,6 +964,473 @@ Assert::exception(
     null,
     403
 );
+
+// =========================================================================
+// PR 1 Security Regression & Legitimate-Use Tests
+// =========================================================================
+
+// INFO-001: Verify pshare query uses strict expire_on > NOW() (never >= NOW())
+Assert::contains('expire_on > NOW()', $GLOBALS['mock_state']['last_pshare_sql']);
+Assert::notContains('expire_on >= NOW()', $GLOBALS['mock_state']['last_pshare_sql']);
+
+// SEC-004: Case-sensitive pwg_representative matching (filename, parent dir, scrubber, format) & canonical ParsedDerivative
+$GLOBALS['mock_state']['is_admin'] = false;
+$GLOBALS['mock_state']['is_guest'] = false;
+$GLOBALS['mock_state']['user'] = ['id' => 5, 'level' => 4, 'enabled_high' => 'false', 'forbidden_categories' => '10', 'image_access_list' => ''];
+$GLOBALS['mock_state']['images'][201] = ['id' => 201, 'path' => './upload/2026/pubdir/caseitem.mp4', 'level' => 0, 'width' => 1920, 'height' => 1080, 'representative_ext' => 'jpg'];
+$GLOBALS['mock_state']['image_cats'][201] = [1];
+$GLOBALS['mock_state']['images'][202] = ['id' => 202, 'path' => './upload/2026/pubdir/CaseItem.mp4', 'level' => 0, 'width' => 1920, 'height' => 1080, 'representative_ext' => 'jpg'];
+$GLOBALS['mock_state']['image_cats'][202] = [10]; // forbidden!
+
+foreach ([
+    '/upload/2026/pubdir/pwg_representative/CaseItem.jpg',
+    '/upload/2026/pubdir/pwg_representative/CaseItem.webm',
+    '/upload/2026/pubdir/pwg_representative/CaseItem-th_1.jpg',
+    '/upload/2026/PubDir/pwg_representative/caseitem.jpg',
+    '/upload/2026/PubDir/pwg_representative/caseitem.webm',
+    '/upload/2026/PubDir/pwg_representative/caseitem-th_1.jpg',
+    '/upload/2026/pubdir/pwg_representative/caseitem.JPG',
+    '/upload/2026/pubdir/pwg_representative/caseitem.WEBM',
+    '/_data/i/upload/2026/PubDir/pwg_representative/caseitem-sq.jpg',
+    '/upload/2026/11/pwg_format/Small_Ok.dng',
+] as $mixedCaseUri) {
+    $mixedCfg = Config::fromPiwigoConf([
+        'picture_ext' => ['jpg', 'jpeg', 'png', 'gif', 'webp'],
+        'file_ext' => ['jpg', 'jpeg', 'png', 'gif', 'webp', 'mp4', 'webm', 'vtt', 'dng'],
+        'enable_formats' => true,
+    ]);
+    Assert::exception(
+        static fn () => AccessVerifier::verify(
+            RequestParser::parse(['REQUEST_URI' => $mixedCaseUri], $mixedCfg),
+            $mixedCfg,
+            $GLOBALS['mock_state']['user'],
+            $tmpRoot
+        ),
+        HttpException::class,
+        null,
+        403,
+        'Expected 403 for mixed-case URI: ' . $mixedCaseUri
+    );
+}
+
+// Positive SEC-004: Exact-case representative & companion derivative succeed with canonical source path
+$exactRepOk = AccessVerifier::verify(
+    RequestParser::parse(['REQUEST_URI' => '/upload/2026/pubdir/pwg_representative/caseitem.jpg'], $cfg),
+    $cfg,
+    $GLOBALS['mock_state']['user'],
+    $tmpRoot
+);
+Assert::same('./upload/2026/pubdir/pwg_representative/caseitem.jpg', $exactRepOk->serveRelPath);
+
+$companionDeriv = AccessVerifier::verify(
+    RequestParser::parse(['REQUEST_URI' => '/_data/i/upload/2026/pubdir/pwg_representative/caseitem-th_2-sq.jpg'], $cfg),
+    $cfg,
+    $GLOBALS['mock_state']['user'],
+    $tmpRoot
+);
+Assert::same('./upload/2026/pubdir/pwg_representative/caseitem-th_2.jpg', $companionDeriv->parsedDerivative?->srcRelPath);
+
+// SEC-004: NFC/NFD gallery derivative canonicalization + exact-match priority over colliding NFC sibling
+if (class_exists(\Normalizer::class)) {
+    $utfCfg = Config::fromPiwigoConf(['piwigo_privacy_allow_special_chars' => true]);
+    // Single NFC DB row (id 125 = ./upload/2026/11/café.jpg): NFD derivative request canonicalizes srcRelPath & derivativeRelPath to NFC!
+    $nfdDerivUri = '/_data/i/upload/2026/11/' . rawurlencode("cafe\u{0301}-me.jpg");
+    $nfcDeriv = AccessVerifier::verify(
+        RequestParser::parse(['REQUEST_URI' => $nfdDerivUri], $utfCfg),
+        $utfCfg,
+        $GLOBALS['mock_state']['user'],
+        $tmpRoot
+    );
+    Assert::same("./upload/2026/11/caf\u{00E9}.jpg", $nfcDeriv->parsedDerivative?->srcRelPath);
+    Assert::same("./_data/i/upload/2026/11/caf\u{00E9}-me.jpg", $nfcDeriv->parsedDerivative?->derivativeRelPath);
+
+    // Colliding private NFD DB row + public NFC DB row: requesting NFD MUST fail closed (403), NEVER fall back to public NFC!
+    $GLOBALS['mock_state']['images'][203] = ['id' => 203, 'path' => "./upload/2026/11/cafe\u{0301}.jpg", 'level' => 0, 'width' => 400, 'height' => 300, 'representative_ext' => null];
+    $GLOBALS['mock_state']['image_cats'][203] = [10]; // forbidden!
+    Assert::exception(
+        static fn () => AccessVerifier::verify(
+            RequestParser::parse(['REQUEST_URI' => $nfdDerivUri], $utfCfg),
+            $utfCfg,
+            $GLOBALS['mock_state']['user'],
+            $tmpRoot
+        ),
+        HttpException::class,
+        null,
+        403
+    );
+    unset($GLOBALS['mock_state']['images'][203], $GLOBALS['mock_state']['image_cats'][203]);
+}
+
+// SEC-005: Non-picture_ext high-res originals (.tif, .heic, .dng, .cr3, .avif, .jxl, .raf, etc.) blocked for non-HD users, allowed for HD!
+$hdrExts = ['tif', 'heic', 'dng', 'cr3', 'raf', 'pef', 'srw', '3fr', 'iiq', 'x3f', 'mrw', 'raw', 'avif', 'jxl', 'bmp', 'jp2'];
+$hdrCfg = Config::fromPiwigoConf([
+    'picture_ext' => ['jpg', 'jpeg', 'png', 'gif', 'webp'],
+    'file_ext' => array_merge(['jpg', 'jpeg', 'png', 'gif', 'webp', 'mp4', 'mp3', 'pdf'], $hdrExts),
+]);
+foreach ($hdrExts as $i => $ext) {
+    Assert::true(AccessVerifier::isHighResRepSourceExt($ext), 'Expected high-res rep ext: ' . $ext);
+    $rowId = 220 + $i;
+    $GLOBALS['mock_state']['images'][$rowId] = [
+        'id' => $rowId,
+        'path' => './upload/2026/11/raw_' . $ext . '.' . $ext,
+        'level' => 0,
+        'width' => 5000,
+        'height' => 4000,
+        'representative_ext' => 'jpg',
+    ];
+    $GLOBALS['mock_state']['image_cats'][$rowId] = [1];
+}
+$GLOBALS['mock_state']['user']['enabled_high'] = 'false';
+foreach (['tif', 'heic', 'dng', 'cr3', 'avif', 'jxl', 'raf'] as $ext) {
+    // Direct original blocked for non-HD
+    Assert::exception(
+        static fn () => AccessVerifier::verify(
+            RequestParser::parse(['REQUEST_URI' => '/upload/2026/11/raw_' . $ext . '.' . $ext], $hdrCfg),
+            $hdrCfg,
+            $GLOBALS['mock_state']['user'],
+            $tmpRoot
+        ),
+        HttpException::class,
+        '%a?%High resolution%a?%',
+        403
+    );
+    // High-res representative blocked for non-HD
+    Assert::exception(
+        static fn () => AccessVerifier::verify(
+            RequestParser::parse(['REQUEST_URI' => '/upload/2026/11/pwg_representative/raw_' . $ext . '.jpg'], $hdrCfg),
+            $hdrCfg,
+            $GLOBALS['mock_state']['user'],
+            $tmpRoot
+        ),
+        HttpException::class,
+        '%a?%High resolution%a?%',
+        403
+    );
+}
+// Positive SEC-005: HD user CAN download .cr3/.tif originals & representatives; non-HD user CAN stream .mp4/.pdf
+$GLOBALS['mock_state']['user']['enabled_high'] = 'true';
+$cr3HdOk = AccessVerifier::verify(
+    RequestParser::parse(['REQUEST_URI' => '/upload/2026/11/raw_cr3.cr3'], $hdrCfg),
+    $hdrCfg,
+    $GLOBALS['mock_state']['user'],
+    $tmpRoot
+);
+Assert::same('./upload/2026/11/raw_cr3.cr3', $cr3HdOk->serveRelPath);
+$GLOBALS['mock_state']['user']['enabled_high'] = 'false';
+
+// SEC-006: Exact-stem row blocks -th_\d+ fallback AND non-video files (e.g. .pdf) CANNOT authorize VideoJS companions!
+$GLOBALS['mock_state']['images'][250] = ['id' => 250, 'path' => './upload/2026/11/clip-th_1.tif', 'level' => 0, 'width' => 400, 'height' => 300, 'representative_ext' => 'jpg'];
+$GLOBALS['mock_state']['image_cats'][250] = [10]; // forbidden! (co-located with public clip.mp4 id=110)
+$GLOBALS['mock_state']['images'][251] = ['id' => 251, 'path' => './upload/2026/11/report.pdf', 'level' => 0, 'width' => 800, 'height' => 600, 'representative_ext' => 'jpg'];
+$GLOBALS['mock_state']['image_cats'][251] = [1]; // public PDF
+$GLOBALS['mock_state']['images'][252] = ['id' => 252, 'path' => './upload/2026/11/report.mov', 'level' => 0, 'width' => 1920, 'height' => 1080, 'representative_ext' => 'jpg'];
+$GLOBALS['mock_state']['image_cats'][252] = [10]; // private MOV
+$GLOBALS['mock_state']['images'][253] = ['id' => 253, 'path' => './upload/2026/11/vacation-th_1.mp4', 'level' => 0, 'width' => 1920, 'height' => 1080, 'representative_ext' => 'jpg'];
+$GLOBALS['mock_state']['image_cats'][253] = [1]; // standalone public video whose stem ends in -th_1
+
+// Private clip-th_1.tif representative MUST NOT fall back to public clip.mp4 (even if attacker supplies clip.mp4's img_id=110!)
+foreach ([
+    '/upload/2026/11/pwg_representative/clip-th_1.jpg',
+    '/110/upload/2026/11/pwg_representative/clip-th_1.jpg',
+] as $scrubberBypassUri) {
+    Assert::exception(
+        static fn () => AccessVerifier::verify(
+            RequestParser::parse(['REQUEST_URI' => $scrubberBypassUri], $zipCfg),
+            $zipCfg,
+            $GLOBALS['mock_state']['user'],
+            $tmpRoot
+        ),
+        HttpException::class,
+        null,
+        403
+    );
+}
+// Public report.pdf MUST NOT authorize private report.mov companions (.mp4, .vtt, -th_1.jpg)
+foreach (['report.mp4', 'report.vtt', 'report-th_1.jpg'] as $pdfComp) {
+    Assert::exception(
+        static fn () => AccessVerifier::verify(
+            RequestParser::parse(['REQUEST_URI' => '/upload/2026/11/pwg_representative/' . $pdfComp], $zipCfg),
+            $zipCfg,
+            $GLOBALS['mock_state']['user'],
+            $tmpRoot
+        ),
+        HttpException::class,
+        null,
+        403
+    );
+}
+// Positive SEC-006: Standalone vacation-th_1.mp4 representative succeeds directly!
+$standaloneTh = AccessVerifier::verify(
+    RequestParser::parse(['REQUEST_URI' => '/upload/2026/11/pwg_representative/vacation-th_1.jpg'], $zipCfg),
+    $zipCfg,
+    $GLOBALS['mock_state']['user'],
+    $tmpRoot
+);
+Assert::same(253, (int) $standaloneTh->elementInfo['id']);
+Assert::same('./upload/2026/11/pwg_representative/vacation-th_1.jpg', $standaloneTh->serveRelPath);
+
+// SEC-010: Null forbidden_categories, string 'true' need_update, IN '0' allowlist, and $principal vs global $user split-brain all fail closed!
+foreach ([
+    ['id' => 5, 'level' => 4, 'enabled_high' => 'false', 'forbidden_categories' => null],
+    ['id' => 5, 'level' => 4, 'enabled_high' => 'false', 'forbidden_categories' => '', 'need_update' => 'true'],
+    ['id' => 5, 'level' => 4, 'enabled_high' => 'false', 'forbidden_categories' => '', 'need_update' => null],
+] as $badCacheUser) {
+    Assert::exception(
+        static fn () => AccessVerifier::verify(
+            RequestParser::parse(['REQUEST_URI' => '/upload/2026/11/small_ok.jpg'], $cfg),
+            $cfg,
+            $badCacheUser,
+            $tmpRoot
+        ),
+        HttpException::class,
+        '%a?%cache%a?%',
+        403
+    );
+}
+
+$zeroAllowPrincipal = new \PiwigoPrivacy\AuthenticatedPrincipal(5, false, false, true, 4, false, '', 'IN', '0', true);
+Assert::exception(
+    static fn () => AccessVerifier::verify(RequestParser::parse(['REQUEST_URI' => '/upload/2026/11/small_ok.jpg'], $cfg), $cfg, $zeroAllowPrincipal, $tmpRoot),
+    HttpException::class,
+    'Access Denied',
+    403
+);
+
+// Split-brain: global mock_state user allows cat 1 & image 107, but $principal denies image 107 or cat 1!
+$splitDenyImgPrincipal = new \PiwigoPrivacy\AuthenticatedPrincipal(5, false, false, true, 4, false, '', 'NOT IN', '107', true);
+Assert::exception(
+    static fn () => AccessVerifier::verify(RequestParser::parse(['REQUEST_URI' => '/upload/2026/11/small_ok.jpg'], $cfg), $cfg, $splitDenyImgPrincipal, $tmpRoot),
+    HttpException::class,
+    'Access Denied',
+    403
+);
+
+$splitInMissPrincipal = new \PiwigoPrivacy\AuthenticatedPrincipal(5, false, false, true, 4, false, '', 'IN', '999', true);
+Assert::exception(
+    static fn () => AccessVerifier::verify(RequestParser::parse(['REQUEST_URI' => '/upload/2026/11/small_ok.jpg'], $cfg), $cfg, $splitInMissPrincipal, $tmpRoot),
+    HttpException::class,
+    'Access Denied',
+    403
+);
+
+$splitCatPrincipal = new \PiwigoPrivacy\AuthenticatedPrincipal(5, false, false, true, 4, false, '1', 'NOT IN', '', true);
+Assert::exception(
+    static fn () => AccessVerifier::verify(RequestParser::parse(['REQUEST_URI' => '/upload/2026/11/small_ok.jpg'], $cfg), $cfg, $splitCatPrincipal, $tmpRoot),
+    HttpException::class,
+    'Access Denied',
+    403
+);
+
+$splitInHitPrincipal = new \PiwigoPrivacy\AuthenticatedPrincipal(5, false, false, true, 4, false, '10', 'IN', '107', true);
+$inHitRes = AccessVerifier::verify(RequestParser::parse(['REQUEST_URI' => '/upload/2026/11/small_ok.jpg'], $cfg), $cfg, $splitInHitPrincipal, $tmpRoot);
+Assert::same(107, (int) $inHitRes->elementInfo['id']);
+
+// SEC-019: assertActionDownloadResolutionPermitted enforces part=e against resolveLargestEnabledType() + disk-dim fallback + SEC-005!
+$savedMap2 = ImageStdParams::$type_map;
+ImageStdParams::$type_map = [
+    IMG_SQUARE => $savedMap2[IMG_SQUARE],
+    IMG_THUMB => $savedMap2[IMG_THUMB],
+    IMG_MEDIUM => $savedMap2[IMG_MEDIUM], // 792x594 max enabled!
+];
+Assert::exception(
+    static fn () => AccessVerifier::assertActionDownloadResolutionPermitted(
+        false,
+        'e',
+        '',
+        false,
+        ['id' => 300, 'path' => './upload/2026/11/large_e.jpg', 'width' => 1200, 'height' => 900],
+        403
+    ),
+    HttpException::class,
+    '%a?%High resolution%a?%',
+    403
+);
+// Disk-dimension fallback on part=e when width/height are null in DB
+$imBigDisk = imagecreatetruecolor(1200, 900);
+imagejpeg($imBigDisk, $tmpRoot . '/upload/2026/11/big_null_dims.jpg', 75);
+Assert::exception(
+    static fn () => AccessVerifier::assertActionDownloadResolutionPermitted(
+        false,
+        'e',
+        '',
+        false,
+        ['id' => 301, 'path' => './upload/2026/11/big_null_dims.jpg', 'width' => null, 'height' => null],
+        403,
+        $tmpRoot . '/'
+    ),
+    HttpException::class,
+    '%a?%High resolution%a?%',
+    403
+);
+// Non-picture_ext high-res (.cr3) denied on part=e when !enabledHigh
+Assert::exception(
+    static fn () => AccessVerifier::assertActionDownloadResolutionPermitted(
+        false,
+        'e',
+        '',
+        false,
+        ['id' => 302, 'path' => './upload/2026/11/raw_cr3.cr3', 'width' => 4000, 'height' => 3000],
+        403
+    ),
+    HttpException::class,
+    '%a?%High resolution%a?%',
+    403
+);
+// Positive SEC-019: 600x400 <= IMG_MEDIUM (792x594) and .mp4 allowed on part=e!
+AccessVerifier::assertActionDownloadResolutionPermitted(
+    false,
+    'e',
+    '',
+    false,
+    ['id' => 303, 'path' => './upload/2026/11/small_e.jpg', 'width' => 600, 'height' => 400],
+    403
+);
+AccessVerifier::assertActionDownloadResolutionPermitted(
+    false,
+    'e',
+    '',
+    false,
+    ['id' => 304, 'path' => './upload/2026/11/vid.mp4', 'width' => 3840, 'height' => 2160],
+    403
+);
+ImageStdParams::$type_map = $savedMap2;
+
+// SEC-003: buildActionStrippedDerivative helper
+$nonHdPrincipal = new \PiwigoPrivacy\AuthenticatedPrincipal(5, false, false, true, 4, false, '', 'NOT IN', '', true);
+$hdPrincipal = new \PiwigoPrivacy\AuthenticatedPrincipal(1, true, false, true, 8, true, '', 'NOT IN', '', true);
+$stripCfg = Config::fromPiwigoConf(['piwigo_privacy_strip_metadata' => true]);
+$actDerivE = AccessVerifier::buildActionStrippedDerivative(
+    $nonHdPrincipal, 'e', '11', ['id' => 107, 'path' => './upload/2026/11/small_ok.jpg', 'width' => 800, 'height' => 600],
+    './upload/2026/11/small_ok.jpg', $tmpRoot . '/', $stripCfg
+);
+Assert::notNull($actDerivE);
+Assert::same('./_data/i/upload/2026/11/small_ok-stripped.jpg', $actDerivE->derivativeRelPath);
+Assert::false($actDerivE->isRepresentativeSource);
+
+$actDerivR = AccessVerifier::buildActionStrippedDerivative(
+    $nonHdPrincipal, 'r', 'pwg_representative', ['id' => 126, 'path' => './upload/2026/11/small_scan.tif', 'width' => 400, 'height' => 300],
+    './upload/2026/11/pwg_representative/small_scan.png', $tmpRoot . '/', $stripCfg
+);
+Assert::notNull($actDerivR);
+Assert::true($actDerivR->isRepresentativeSource);
+
+Assert::null(AccessVerifier::buildActionStrippedDerivative(
+    $nonHdPrincipal, 'r', 'pwg_representative', ['id' => 103, 'path' => './upload/2026/11/vid.mp4'],
+    './upload/2026/11/pwg_representative/vid.jpg', $tmpRoot . '/', $stripCfg
+));
+Assert::null(AccessVerifier::buildActionStrippedDerivative(
+    $hdPrincipal, 'e', '11', ['id' => 107, 'path' => './upload/2026/11/small_ok.jpg'],
+    './upload/2026/11/small_ok.jpg', $tmpRoot . '/', $stripCfg
+));
+Assert::null(AccessVerifier::buildActionStrippedDerivative(
+    $nonHdPrincipal, 'f', 'pwg_format', ['id' => 107, 'path' => './upload/2026/11/small_ok.jpg'],
+    './upload/2026/11/pwg_format/small_ok.dng', $tmpRoot . '/', $stripCfg
+));
+
+// SEC-032: enabledHigh=true + grantedViaPshare=true + unchangedFallback=true MUST STILL enforce IMG_MEDIUM cap!
+$hdPshareFallback = ResolvedMedia::forGalleryDerivative(
+    DerivativeGenerator::parseRequestPath('./_data/i/galleries/priv/secret-me.jpg', $cfg),
+    $GLOBALS['mock_state']['images'][102], // 4000x3000 > IMG_MEDIUM
+    enabledHigh: true,
+    grantedViaPshare: true
+);
+$GLOBALS['mock_state']['is_guest'] = true; // verify explicit denyCode=403 overrides global is_a_guest()!
+Assert::exception(
+    static fn () => AccessVerifier::assertDerivativeFallbackPermitted(
+        $hdPshareFallback,
+        new DerivativeResult('./galleries/priv/secret.jpg', false, unchangedFallback: true),
+        403
+    ),
+    HttpException::class,
+    '%a?%fallback denied%a?%',
+    403
+);
+
+// SEC-033: Unauthenticated guest cannot probe plugins/* derivatives EVEN when guest_access=true; unauthorized status also denied; authenticated user allowed!
+$GLOBALS['mock_state']['is_guest'] = true;
+$GLOBALS['mock_state']['guest_access'] = true;
+$GLOBALS['mock_state']['is_admin'] = false;
+Assert::exception(
+    static fn () => AccessVerifier::verify(
+        RequestParser::parse(['REQUEST_URI' => '/_data/i/plugins/other_plugin/logo-sq.png'], $cfg),
+        $cfg,
+        $GLOBALS['mock_state']['user'],
+        $tmpRoot
+    ),
+    HttpException::class,
+    '%a?%authentication%a?%',
+    401
+);
+$unauthNonGuest = new \PiwigoPrivacy\AuthenticatedPrincipal(5, false, false, false, 0, false, '', 'NOT IN', '', true);
+Assert::exception(
+    static fn () => AccessVerifier::verify(
+        RequestParser::parse(['REQUEST_URI' => '/_data/i/plugins/other_plugin/logo-sq.png'], $cfg),
+        $cfg,
+        $unauthNonGuest,
+        $tmpRoot
+    ),
+    HttpException::class,
+    '%a?%authentication%a?%',
+    403
+);
+$authPluginPrincipal = new \PiwigoPrivacy\AuthenticatedPrincipal(5, false, false, true, 0, false, '', 'NOT IN', '', true);
+$pluginOk = AccessVerifier::verify(
+    RequestParser::parse(['REQUEST_URI' => '/_data/i/plugins/other_plugin/logo-sq.png'], $cfg),
+    $cfg,
+    $authPluginPrincipal,
+    $tmpRoot
+);
+Assert::same(ResolvedMedia::KIND_DERIVATIVE_THEME, $pluginOk->kind);
+
+// SEC-019: part=r disk-dimension fallback when DB dims are null
+mkdir($tmpRoot . '/upload/2026/11/pwg_representative', 0755, true);
+copy($tmpRoot . '/upload/2026/11/big_null_dims.jpg', $tmpRoot . '/upload/2026/11/pwg_representative/raw_null.jpg');
+$savedMap3 = ImageStdParams::$type_map;
+ImageStdParams::$type_map = [IMG_MEDIUM => $savedMap3[IMG_MEDIUM]];
+Assert::exception(
+    static fn () => AccessVerifier::assertActionDownloadResolutionPermitted(
+        false,
+        'r',
+        'pwg_representative',
+        false,
+        ['id' => 305, 'path' => './upload/2026/11/raw_null.tif', 'representative_ext' => 'jpg', 'width' => null, 'height' => null],
+        403,
+        $tmpRoot . '/'
+    ),
+    HttpException::class,
+    '%a?%High resolution%a?%',
+    403
+);
+ImageStdParams::$type_map = $savedMap3;
+@unlink($tmpRoot . '/upload/2026/11/pwg_representative/raw_null.jpg');
+@rmdir($tmpRoot . '/upload/2026/11/pwg_representative');
+@unlink($tmpRoot . '/upload/2026/11/big_null_dims.jpg');
+@unlink($tmpRoot . '/upload/2026/11/null_dims.jpg');
+@rmdir($tmpRoot . '/upload/2026/11');
+@rmdir($tmpRoot . '/upload/2026');
+@rmdir($tmpRoot . '/upload');
+@unlink($tmpRoot . '/plugins/other_plugin/logo.png');
+@rmdir($tmpRoot . '/plugins/other_plugin');
+@unlink($tmpRoot . '/plugins/aliased_self');
+
+// SEC-010: Subprocess verifying authorizeImageAccess fails closed (403) when get_sql_condition_FandF is unavailable!
+$autoloadReal = realpath(__DIR__ . '/../include/autoload.php');
+$noFandfSnippet = 'require ' . var_export($autoloadReal, true) . '; '
+    . 'define("IMAGES_TABLE", "piwigo_images"); define("IMAGE_CATEGORY_TABLE", "piwigo_image_category"); '
+    . 'function pwg_query(string $q): array { return [["id" => 1, "path" => "./upload/2026/a.jpg", "level" => 0]]; } '
+    . 'function pwg_db_fetch_assoc(array &$r): array|false { return array_shift($r) ?? false; } '
+    . '$cfg = PiwigoPrivacy\Config::fromPiwigoConf([]); '
+    . '$p = new PiwigoPrivacy\AuthenticatedPrincipal(5, false, false, true, 4, false, "", "NOT IN", "", true); '
+    . 'try { PiwigoPrivacy\AccessVerifier::verify(PiwigoPrivacy\RequestParser::parse(["REQUEST_URI" => "/upload/2026/a.jpg"], $cfg), $cfg, $p, "./"); echo "LEAKED"; } '
+    . 'catch (PiwigoPrivacy\HttpException $e) { echo $e->statusCode . ":" . $e->getMessage(); }';
+$nfProc = proc_open([PHP_BINARY, '-r', $noFandfSnippet], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $nfPipes);
+Assert::type('resource', $nfProc);
+$nfOut = stream_get_contents($nfPipes[1]);
+$nfErr = stream_get_contents($nfPipes[2]);
+fclose($nfPipes[1]);
+fclose($nfPipes[2]);
+Assert::same(0, proc_close($nfProc), (string) $nfErr);
+Assert::same('403:Access control unavailable', $nfOut);
 
 
 

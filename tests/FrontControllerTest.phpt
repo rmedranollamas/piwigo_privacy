@@ -139,7 +139,7 @@ Assert::same(
     $decoded['url']
 );
 
-// 3. ajaxload=true under MODE_PHP (rewriteUrls=true) outputs get.php URL with ?b=
+// 3. SEC-036: ajaxload=true under MODE_PHP (rewriteUrls=true) encodes '#' filename cleanly without fragment corruption & round-trips!
 $phpCfg = Config::fromPiwigoConf([
     'piwigo_privacy_mode' => 'php',
     'piwigo_privacy_allow_special_chars' => true,
@@ -158,8 +158,30 @@ FrontController::handle(
 );
 Assert::same(200, $rAjaxPhp->status);
 $decodedPhp = json_decode($rAjaxPhp->body, true);
-Assert::contains('/plugins/piwigo_privacy/get.php?img_id=99&file=_data%2Fi%2F', $decodedPhp['url']);
-Assert::contains('&b=99', $decodedPhp['url']);
+Assert::same(
+    '/plugins/piwigo_privacy/get.php?img_id=99&file=_data%2Fi%2Fupload%2F2026%2Fa%20b%2Fsmall%20%231-me.jpg&b=99',
+    $decodedPhp['url']
+);
+Assert::notContains('#', $decodedPhp['url']);
+$roundtripPhp = \PiwigoPrivacy\RequestParser::parse(['REQUEST_URI' => $decodedPhp['url']], $phpCfg);
+Assert::same('./_data/i/upload/2026/a b/small #1-me.jpg', $roundtripPhp->normalizedPath);
+Assert::same('99', $roundtripPhp->cacheBusterValue);
+
+// 3b. SEC-012: API key header never leaks into ajaxload=true JSON even if a non-30-char ?auth= value is in REQUEST_URI
+$rAjaxNoApiLeak = new FakeResponse();
+$apiKeyLike = 'pkid-20261116-abcdef12345678901234:secretsecretsecretsecretsecretsecret1234';
+FrontController::handle(
+    ['REQUEST_URI' => '/i.php?/upload/2026/a%20b/small%20%231-me.jpg&ajaxload=true&auth=' . rawurlencode($apiKeyLike)],
+    $nginxCfg,
+    $user,
+    $root . '/',
+    $rAjaxNoApiLeak->createResponder(),
+    'https://gallery.example.com/',
+    static fn (string $p): object => new FcImageDouble()
+);
+Assert::same(200, $rAjaxNoApiLeak->status);
+Assert::notContains('pkid-', $rAjaxNoApiLeak->body);
+Assert::notContains('auth=', $rAjaxNoApiLeak->body);
 
 // 4. KIND_DERIVATIVE_THEME materializes into _data/i/themes/... and serves via X-Accel-Redirect
 $rTheme = new FakeResponse();
@@ -191,6 +213,88 @@ Assert::same(500, $rErr->status);
 Assert::same('Internal Server Error', $rErr->body);
 Assert::notContains("\r", $GLOBALS['fc_state']['logs'][0]['msg']);
 Assert::contains('uri=', $GLOBALS['fc_state']['logs'][0]['msg']);
+
+// 5b. SEC-024: logDenial redacts auth= and pshare= query tokens (raw, &amp;, and percent-encoded inner query)
+$GLOBALS['fc_state']['logs'] = [];
+$secretAuth = 'SecretNotifToken1234567890ABCD';
+$secretPshare = 'SecretPshareKey1234567890ABCDE';
+$rRedact1 = new FakeResponse();
+FrontController::handle(
+    [
+        'REQUEST_METHOD' => 'POST',
+        'REQUEST_URI' => '/upload/2026/a.jpg?auth=' . $secretAuth . '&pshare=' . $secretPshare . '&b=77',
+        'REMOTE_ADDR' => '192.0.2.12',
+    ],
+    $nginxCfg,
+    $user,
+    $root . '/',
+    $rRedact1->createResponder(),
+    '/'
+);
+Assert::same(405, $rRedact1->status);
+Assert::notContains($secretAuth, $GLOBALS['fc_state']['logs'][0]['msg']);
+Assert::notContains($secretPshare, $GLOBALS['fc_state']['logs'][0]['msg']);
+Assert::contains('auth=[REDACTED]', $GLOBALS['fc_state']['logs'][0]['msg']);
+Assert::contains('pshare=[REDACTED]', $GLOBALS['fc_state']['logs'][0]['msg']);
+Assert::contains('&b=77', $GLOBALS['fc_state']['logs'][0]['msg']);
+
+$GLOBALS['fc_state']['logs'] = [];
+$rRedact2 = new FakeResponse();
+FrontController::handle(
+    [
+        'REQUEST_METHOD' => 'POST',
+        'REQUEST_URI' => '/plugins/piwigo_privacy/get.php?img_id=99&file=upload%2Fa.jpg%3Fpshare%3D' . $secretPshare . '%26auth%3D' . $secretAuth . '&amp;auth=' . $secretAuth,
+    ],
+    $nginxCfg,
+    $user,
+    $root . '/',
+    $rRedact2->createResponder(),
+    '/'
+);
+Assert::same(405, $rRedact2->status);
+Assert::notContains($secretAuth, $GLOBALS['fc_state']['logs'][0]['msg']);
+Assert::notContains($secretPshare, $GLOBALS['fc_state']['logs'][0]['msg']);
+Assert::contains('%3Fpshare%3D[REDACTED]', $GLOBALS['fc_state']['logs'][0]['msg']);
+Assert::contains('%26auth%3D[REDACTED]', $GLOBALS['fc_state']['logs'][0]['msg']);
+
+// 5c. SEC-033: During gallery_locked=true, invalid API keys and valid non-admin users BOTH receive uniform 503!
+$lockedCfg = Config::fromPiwigoConf([
+    'piwigo_privacy_redirect_header' => 'X-Accel-Redirect',
+    'gallery_locked' => true,
+]);
+$rLockedInvalidKey = new FakeResponse();
+$uGuest = $userGuest;
+$GLOBALS['user'] = $uGuest;
+FrontController::handle(
+    [
+        'REQUEST_URI' => '/upload/2026/a%20b/small%20%231.jpg',
+        'HTTP_X_PIWIGO_API' => 'pkid-invalid:wrongsecret',
+    ],
+    $lockedCfg,
+    $uGuest,
+    $root . '/',
+    $rLockedInvalidKey->createResponder(),
+    '/'
+);
+Assert::same(503, $rLockedInvalidKey->status);
+Assert::same('Service Unavailable', $rLockedInvalidKey->body);
+
+$rLockedNonAdmin = new FakeResponse();
+$uNonAdmin = $GLOBALS['fc_state']['user'];
+$GLOBALS['user'] = $uNonAdmin;
+FrontController::handle(
+    ['REQUEST_URI' => '/upload/2026/a%20b/small%20%231.jpg'],
+    $lockedCfg,
+    $uNonAdmin,
+    $root . '/',
+    $rLockedNonAdmin->createResponder(),
+    '/',
+    null,
+    $GLOBALS['fc_state']['auth_key'],
+    false
+);
+Assert::same(503, $rLockedNonAdmin->status);
+Assert::same('Service Unavailable', $rLockedNonAdmin->body);
 
 // 6. Disallowed HTTP method POST -> 405 Method Not Allowed with Allow: GET, HEAD + debug logger
 $r405 = new FakeResponse();
@@ -318,9 +422,12 @@ $dieCmd[] = $dieScript;
 $proc = proc_open($dieCmd, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, null, $_ENV);
 Assert::type('resource', $proc);
 $dieStdout = stream_get_contents($pipes[1]);
+$dieStderr = stream_get_contents($pipes[2]);
 fclose($pipes[1]);
 fclose($pipes[2]);
-proc_close($proc);
+$dieRc = proc_close($proc);
+Assert::same(0, $dieRc, (string) $dieStderr);
+Assert::same('', $dieStderr);
 Assert::same('Internal Server Error', $dieStdout);
 
 

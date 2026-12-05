@@ -29,11 +29,40 @@ final class AuthenticatedPrincipal
     }
 
     /**
-     * Fails closed when Piwigo per-image ACL allowlist mode ('IN') has an empty allowlist (SEC-003).
+     * Fails closed when Piwigo per-image ACL allowlist mode ('IN') has no positive image IDs (SEC-003, SEC-010).
      */
     public function hasEmptyAllowlist(): bool
     {
-        return strtoupper(trim($this->imageAccessType)) !== 'NOT IN'
-            && trim($this->imageAccessList) === '';
+        if (strtoupper(trim($this->imageAccessType)) === 'NOT IN') {
+            return false;
+        }
+
+        return self::parsePositiveIntList($this->imageAccessList) === [];
+    }
+
+    /**
+     * Parses a comma-separated Piwigo ID list into deduplicated positive integer IDs.
+     *
+     * @return list<int>
+     */
+    public static function parsePositiveIntList(string $rawList): array
+    {
+        $trimmed = trim($rawList);
+        if ($trimmed === '') {
+            return [];
+        }
+
+        $ids = [];
+        foreach (explode(',', $trimmed) as $token) {
+            $part = trim($token);
+            if ($part !== '' && ctype_digit($part)) {
+                $id = (int) $part;
+                if ($id > 0) {
+                    $ids[] = $id;
+                }
+            }
+        }
+
+        return array_values(array_unique($ids));
     }
 }

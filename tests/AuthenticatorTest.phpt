@@ -61,19 +61,43 @@ function build_user(int $uid, bool $useCache = true): array
     ];
 }
 
-// 1. scrubBootstrapSuperglobals neutralizes act, auth, method, ato_*, REDIRECT_* and extracts stateless ?auth=
-$get = ['act' => 'logout', 'auth' => 'notifkey1234567890abcdef123456', 'method' => 'pwg.test', 'ato_x' => '1', 'file' => 'a.jpg'];
-$post = ['method' => 'pwg.post'];
-$req = ['act' => 'logout', 'auth' => 'x', 'method' => 'y', 'ato_z' => '2'];
+// 1. scrubBootstrapSuperglobals clears $_GET/$_POST/$_REQUEST completely, strips non-string/lang cookies, and extracts ?auth= (SEC-011)
+$get = ['act' => 'logout', 'auth' => 'notifkey1234567890abcdef123456', 'method' => 'pwg.test', 'ato_x' => '1', 'file' => 'a.jpg', 'filter' => ['nested']];
+$post = ['method' => 'pwg.post', 'extra' => 'body'];
+$req = ['act' => 'logout', 'auth' => 'x', 'method' => 'y', 'ato_z' => '2', 'mobile' => '1'];
 $cookie = ['pwg_id' => 'sess123'];
 $server = ['REDIRECT_URL' => '/evil', 'REDIRECT_SCRIPT_NAME' => '/evil.php', 'REQUEST_URI' => '/upload/a.jpg'];
 
 $boot = Authenticator::scrubBootstrapSuperglobals($get, $post, $req, $cookie, $server);
 Assert::same('notifkey1234567890abcdef123456', $boot['statelessAuthKey']);
 Assert::false($boot['hadSessionCookie']);
+Assert::same([], $get);
+Assert::same([], $post);
+Assert::same([], $req);
 Assert::same([], $cookie);
-Assert::false(isset($get['act'], $get['auth'], $get['method'], $get['ato_x'], $post['method'], $server['REDIRECT_URL'], $server['REDIRECT_SCRIPT_NAME']));
+Assert::false(isset($server['REDIRECT_URL'], $server['REDIRECT_SCRIPT_NAME']));
 Assert::true(defined('PWG_API_KEY_REQUEST') && PWG_API_KEY_REQUEST === true);
+
+// SEC-011: Non-stateless scrub clears query/body superglobals and strips non-string & lang cookies while keeping valid pwg_id
+$get2 = ['filter' => ['a'], 'mobile' => '1'];
+$post2 = ['foo' => 'bar'];
+$req2 = ['filter' => ['a']];
+$cookie2 = [
+    'pwg_id' => 'sess456',
+    'pwg_remember' => ['array_dos_attempt'],
+    'lang' => 'fr_FR',
+    'LANG' => 'de_DE',
+    0 => 'int_key',
+    'custom_ok' => 'val',
+];
+$server2 = ['REQUEST_URI' => '/upload/a.jpg'];
+$boot2 = Authenticator::scrubBootstrapSuperglobals($get2, $post2, $req2, $cookie2, $server2);
+Assert::null($boot2['statelessAuthKey']);
+Assert::true($boot2['hadSessionCookie']);
+Assert::same([], $get2);
+Assert::same([], $post2);
+Assert::same([], $req2);
+Assert::same(['pwg_id' => 'sess456', 'custom_ok' => 'val'], $cookie2);
 
 // 2. prepareSessionHeaders sets empty cache limiter cleanly before session starts
 Authenticator::prepareSessionHeaders();
@@ -115,16 +139,42 @@ Assert::same(7, $notifPrincipal->userId);
 Assert::same('10,11', $notifPrincipal->forbiddenCategories);
 Assert::same(['user_init'], $GLOBALS['auth_mock']['notify_calls']);
 
-// Invalid ?auth= key format rejects with 401
-$badAuthRef = [];
+// SEC-012: Piwigo 16 pkid-*:<secret> API key MUST be rejected when passed in ?auth= query param (header only!)
+$apiInQueryRef = [];
 Assert::exception(
-    static fn () => Authenticator::authenticate([], $badAuthRef, 'bad!key', false),
+    static fn () => Authenticator::authenticate(
+        [],
+        $apiInQueryRef,
+        'pkid-20261116-abcdef12345678901234:0123456789abcdef0123456789abcdef01234567',
+        false
+    ),
     HttpException::class,
     'Invalid auth_key',
     401
 );
 
-// 4. SEC-001 guard: session user with page[user_use_cache]=false rebuilds build_user($uid, true)
+// Invalid ?auth= key formats (wrong length / punctuation) reject with 401
+foreach (['bad!key', str_repeat('a', 29), str_repeat('a', 31), 'notifkey1234567890_bcdef-23456'] as $badAuth) {
+    $badAuthRef = [];
+    Assert::exception(
+        static fn () => Authenticator::authenticate([], $badAuthRef, $badAuth, false),
+        HttpException::class,
+        'Invalid auth_key',
+        401
+    );
+}
+
+// 4. SEC-001 / SEC-010 guard: user_use_cache=false, null forbidden_categories, and string need_update='true' rebuild cache
+Assert::false(Authenticator::isPermissionCacheValid([]));
+Assert::false(Authenticator::isPermissionCacheValid(['forbidden_categories' => null]));
+Assert::false(Authenticator::isPermissionCacheValid(['forbidden_categories' => 123]));
+Assert::false(Authenticator::isPermissionCacheValid(['forbidden_categories' => '', 'need_update' => 'true']));
+Assert::false(Authenticator::isPermissionCacheValid(['forbidden_categories' => '', 'need_update' => true]));
+Assert::false(Authenticator::isPermissionCacheValid(['forbidden_categories' => '', 'need_update' => null]));
+Assert::true(Authenticator::isPermissionCacheValid(['forbidden_categories' => '', 'need_update' => 'false']));
+Assert::true(Authenticator::isPermissionCacheValid(['forbidden_categories' => '10', 'need_update' => false]));
+Assert::true(Authenticator::isPermissionCacheValid(['forbidden_categories' => '10']));
+
 $GLOBALS['auth_mock']['build_calls'] = [];
 $GLOBALS['auth_mock']['is_admin'] = false;
 $GLOBALS['auth_mock']['is_guest'] = false;
@@ -135,6 +185,43 @@ $sessPrincipal = Authenticator::authenticate([], $sessRef, null, true);
 Assert::same([[7, true]], $GLOBALS['auth_mock']['build_calls']);
 Assert::same('10,11', $sessPrincipal->forbiddenCategories);
 Assert::same('42,43', $sessPrincipal->imageAccessList);
+Assert::true($sessPrincipal->permissionCacheVerified);
+Assert::true($GLOBALS['page']['user_use_cache']);
+
+// SEC-010: NULL forbidden_categories and string 'true' need_update both trigger rebuild (including on stateless requests!)
+$GLOBALS['auth_mock']['build_calls'] = [];
+$GLOBALS['page'] = ['user_use_cache' => true];
+$GLOBALS['user'] = ['id' => 7, 'level' => 4, 'forbidden_categories' => null, 'need_update' => null];
+$nullRef = $GLOBALS['user'];
+$nullPrincipal = Authenticator::authenticate([], $nullRef, null, true);
+Assert::same([[7, true]], $GLOBALS['auth_mock']['build_calls']);
+Assert::true($nullPrincipal->permissionCacheVerified);
+
+$GLOBALS['auth_mock']['build_calls'] = [];
+$GLOBALS['user'] = ['id' => 7, 'level' => 4, 'forbidden_categories' => '', 'need_update' => 'true'];
+$staleRef = $GLOBALS['user'];
+$stalePrincipal = Authenticator::authenticate([], $staleRef, null, true);
+Assert::same([[7, true]], $GLOBALS['auth_mock']['build_calls']);
+Assert::true($stalePrincipal->permissionCacheVerified);
+
+// SEC-010: Stateless request where user_use_cache=false also triggers rebuild
+$GLOBALS['auth_mock']['build_calls'] = [];
+$GLOBALS['page'] = ['user_use_cache' => false];
+$GLOBALS['user'] = [];
+$statelessRebuildRef = [];
+$statelessRebuildPrincipal = Authenticator::authenticate([], $statelessRebuildRef, 'notifkey1234567890abcdef123456', false);
+Assert::true($statelessRebuildPrincipal->permissionCacheVerified);
+Assert::true($GLOBALS['page']['user_use_cache']);
+Assert::same(2, count($GLOBALS['auth_mock']['build_calls'])); // 1 from login + 1 from user_use_cache=false check
+
+// SEC-010: AuthenticatedPrincipal::hasEmptyAllowlist treats '', '0', and lists without positive IDs as empty
+foreach (['', '   ', '0', '0, 0', '-5, abc, 0'] as $emptyCsv) {
+    $p = new AuthenticatedPrincipal(5, false, false, true, 4, false, '', 'IN', $emptyCsv, true);
+    Assert::true($p->hasEmptyAllowlist(), 'Expected empty allowlist for: ' . $emptyCsv);
+}
+Assert::false((new AuthenticatedPrincipal(5, false, false, true, 4, false, '', 'IN', '0, 42', true))->hasEmptyAllowlist());
+Assert::false((new AuthenticatedPrincipal(5, false, false, true, 4, false, '', 'NOT IN', '0', true))->hasEmptyAllowlist());
+Assert::same([42, 7], AuthenticatedPrincipal::parsePositiveIntList('0, 42, -1, 7, 42, foo'));
 
 // 5. Session lock release destroys cookieless session and cleans empty session file
 ini_set('session.save_path', sys_get_temp_dir());
@@ -154,17 +241,31 @@ $compatRef = $GLOBALS['user'];
 Authenticator::authenticateAndReleaseLock([], $compatRef);
 Assert::same('10', $compatRef['forbidden_categories']);
 
-// 7. Session lock release branches: stateless+cookie (session_abort), stateful cookieless (session_destroy), stateful+cookie (session_write_close)
+// 7. SEC-011: releaseSessionLock uses session_abort() on cookied requests so session mutations are NOT persisted!
+@session_start();
+$persistSid = session_id();
+$_SESSION['clean_key'] = 'original_value';
+session_write_close();
+
+session_id($persistSid);
+@session_start();
+$_SESSION['tampered_filter'] = 'injected';
+Authenticator::releaseSessionLock(false, true);
+Assert::notSame(PHP_SESSION_ACTIVE, session_status());
+
+session_id($persistSid);
+@session_start();
+Assert::same('original_value', $_SESSION['clean_key'] ?? null);
+Assert::false(isset($_SESSION['tampered_filter']));
+@session_destroy();
+
+// Remaining releaseSessionLock branches: stateless+cookie and stateful cookieless
 @session_start();
 Authenticator::releaseSessionLock(true, true);
 Assert::notSame(PHP_SESSION_ACTIVE, session_status());
 
 @session_start();
 Authenticator::releaseSessionLock(false, false);
-Assert::notSame(PHP_SESSION_ACTIVE, session_status());
-
-@session_start();
-Authenticator::releaseSessionLock(false, true);
 Assert::notSame(PHP_SESSION_ACTIVE, session_status());
 
 // Valid format key rejected by auth_key_login -> 401

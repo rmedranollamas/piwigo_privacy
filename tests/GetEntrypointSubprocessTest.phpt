@@ -31,6 +31,23 @@ touch($tmpPiwigo . '/_data/i/upload/2026/11/sample-me.jpg', 1700000010);
 
 $mockCommon = <<<'PHP'
 <?php
+// SEC-011 canary: POST requests MUST be rejected with 405 BEFORE common.inc.php is ever included!
+if (isset($_SERVER['REQUEST_METHOD']) && strtoupper((string) $_SERVER['REQUEST_METHOD']) === 'POST') {
+    fwrite(STDERR, 'FAIL:POST_REACHED_COMMON');
+    exit(98);
+}
+// SEC-011: Verify get.php scrubbed $_GET/$_POST/$_REQUEST and non-string/lang $_COOKIE BEFORE common.inc.php.
+if (!empty($_ENV['ASSERT_SCRUBBED'])) {
+    if ($_GET !== [] || $_POST !== [] || $_REQUEST !== [] || isset($_COOKIE['lang']) || isset($_COOKIE['pwg_remember'])) {
+        fwrite(STDERR, 'FAIL:SUPERGLOBALS_NOT_SCRUBBED');
+        exit(97);
+    }
+}
+if (!empty($_ENV['MOCK_COMMON_EARLY_EXIT'])) {
+    ob_start();
+    echo 'STRAY_COMMON_HTML';
+    exit(0);
+}
 // Verify get.php neutralized session_cache_limiter BEFORE common.inc.php runs session_start().
 if (session_cache_limiter() !== '') {
     fwrite(STDERR, 'FAIL:session_cache_limiter=' . session_cache_limiter());
@@ -185,6 +202,7 @@ register_shutdown_function(static function () use ($tmpPiwigo, $symlinkedPluginT
     @unlink($tmpPiwigo . '/plugins/piwigo_privacy/include');
     @unlink($tmpPiwigo . '/plugins/piwigo_privacy/get.php');
     @unlink($tmpPiwigo . '/plugins/piwigo_privacy/main.inc.php');
+    @unlink($tmpPiwigo . '/plugins/piwigo_privacy/scrub_wrapper.php');
     @rmdir($tmpPiwigo . '/plugins/piwigo_privacy');
     @rmdir($tmpPiwigo . '/plugins');
     @unlink($tmpPiwigo . '/upload/2026/11/sample.jpg');
@@ -294,7 +312,7 @@ Assert::same(0, $resSymlink['code'], $resSymlink['stderr']);
 Assert::same('', $resSymlink['stderr']);
 Assert::same('{"url":"/_data/i/upload/2026/11/sample-me.jpg"}', $resSymlink['stdout']);
 
-// 6. ISM-005: Fail-closed 503 Service Unavailable when plugin is deactivated in Piwigo Admin.
+// 6. ISM-005 & SEC-038: Fail-closed 503 when plugin is deactivated; HEAD emits empty body!
 $resInactive = $runGet([
     'REQUEST_URI' => '/piwigo/upload/2026/11/sample.jpg',
     'SCRIPT_NAME' => '/piwigo/plugins/piwigo_privacy/get.php',
@@ -305,7 +323,18 @@ $resInactive = $runGet([
 Assert::same(0, $resInactive['code'], $resInactive['stderr']);
 Assert::same('Service Unavailable', $resInactive['stdout']);
 
-// 7. SEC-013: gallery_locked allows admin X-PIWIGO-API via early user_init and returns clean 503 to non-admins.
+$resInactiveHead = $runGet([
+    'REQUEST_METHOD' => 'HEAD',
+    'REQUEST_URI' => '/piwigo/upload/2026/11/sample.jpg',
+    'SCRIPT_NAME' => '/piwigo/plugins/piwigo_privacy/get.php',
+    'SCRIPT_FILENAME' => $scriptFilename,
+    'MOCK_PLUGIN_INACTIVE' => '1',
+    'MOCK_SUBPATH_ROOT' => '1',
+]);
+Assert::same(0, $resInactiveHead['code'], $resInactiveHead['stderr']);
+Assert::same('', $resInactiveHead['stdout']);
+
+// 7. SEC-013 & SEC-033: gallery_locked allows admin X-PIWIGO-API and returns uniform 503 for invalid key, non-admin key, and guest.
 $resLockedAdmin = $runGet([
     'REQUEST_URI' => '/upload/2026/11/sample.jpg',
     'SCRIPT_NAME' => '/plugins/piwigo_privacy/get.php',
@@ -316,6 +345,26 @@ $resLockedAdmin = $runGet([
 Assert::same(0, $resLockedAdmin['code'], $resLockedAdmin['stderr']);
 Assert::same('', $resLockedAdmin['stdout']);
 
+$resLockedInvalidKey = $runGet([
+    'REQUEST_URI' => '/upload/2026/11/sample.jpg',
+    'SCRIPT_NAME' => '/plugins/piwigo_privacy/get.php',
+    'SCRIPT_FILENAME' => $scriptFilename,
+    'MOCK_GALLERY_LOCKED' => '1',
+    'HTTP_X_PIWIGO_API' => 'pkid-invalid:bad',
+]);
+Assert::same(0, $resLockedInvalidKey['code'], $resLockedInvalidKey['stderr']);
+Assert::same('Service Unavailable', $resLockedInvalidKey['stdout']);
+
+$resLockedNonAdminKey = $runGet([
+    'REQUEST_URI' => '/upload/2026/11/sample.jpg',
+    'SCRIPT_NAME' => '/plugins/piwigo_privacy/get.php',
+    'SCRIPT_FILENAME' => $scriptFilename,
+    'MOCK_GALLERY_LOCKED' => '1',
+    'HTTP_X_PIWIGO_API' => 'pkid-20261116-useruser123456789012:usersecret',
+]);
+Assert::same(0, $resLockedNonAdminKey['code'], $resLockedNonAdminKey['stderr']);
+Assert::same('Service Unavailable', $resLockedNonAdminKey['stdout']);
+
 $resLockedGuest = $runGet([
     'REQUEST_URI' => '/upload/2026/11/sample.jpg',
     'SCRIPT_NAME' => '/plugins/piwigo_privacy_sym/get.php',
@@ -325,4 +374,44 @@ $resLockedGuest = $runGet([
 ], sys_get_temp_dir(), $symScript);
 Assert::same(0, $resLockedGuest['code'], $resLockedGuest['stderr']);
 Assert::same('Service Unavailable', $resLockedGuest['stdout']);
+
+// 8. SEC-011: POST request rejected with 405 BEFORE common.inc.php is included (canary would exit 98 if reached).
+$resPost = $runGet([
+    'REQUEST_METHOD' => 'POST',
+    'REQUEST_URI' => '/upload/2026/11/sample.jpg',
+    'SCRIPT_NAME' => '/plugins/piwigo_privacy/get.php',
+    'SCRIPT_FILENAME' => $scriptFilename,
+]);
+Assert::same(0, $resPost['code'], $resPost['stderr']);
+Assert::same('', $resPost['stderr']);
+Assert::same('Method Not Allowed', $resPost['stdout']);
+
+// 9. SEC-011: Pre-bootstrap shutdown guard catches stray exit/fatal inside common.inc.php and emits safe 500.
+$resCommonExit = $runGet([
+    'REQUEST_URI' => '/upload/2026/11/sample.jpg',
+    'SCRIPT_NAME' => '/plugins/piwigo_privacy/get.php',
+    'SCRIPT_FILENAME' => $scriptFilename,
+    'MOCK_COMMON_EARLY_EXIT' => '1',
+]);
+Assert::same(0, $resCommonExit['code'], $resCommonExit['stderr']);
+Assert::same('Internal Server Error', $resCommonExit['stdout']);
+
+// 10. SEC-011: Array $_GET/$_COOKIE parameters and 'lang' cookie are scrubbed cleanly before common.inc.php runs.
+file_put_contents($tmpPiwigo . '/plugins/piwigo_privacy/scrub_wrapper.php', <<<'PHP'
+<?php
+$_GET = ['filter' => ['nested'], 'mobile' => '1'];
+$_POST = ['evil' => '1'];
+$_REQUEST = ['filter' => ['nested']];
+$_COOKIE = ['pwg_remember' => ['arr'], 'lang' => 'fr_FR', 'pwg_id' => 'sess'];
+require __DIR__ . '/get.php';
+PHP);
+$resScrub = $runGet([
+    'REQUEST_URI' => '/upload/2026/11/sample.jpg',
+    'SCRIPT_NAME' => '/plugins/piwigo_privacy/get.php',
+    'SCRIPT_FILENAME' => $scriptFilename,
+    'ASSERT_SCRUBBED' => '1',
+], $tmpPiwigo . '/plugins/piwigo_privacy', 'scrub_wrapper.php');
+Assert::same(0, $resScrub['code'], $resScrub['stderr']);
+Assert::same('', $resScrub['stderr']);
+Assert::same('', $resScrub['stdout']);
 

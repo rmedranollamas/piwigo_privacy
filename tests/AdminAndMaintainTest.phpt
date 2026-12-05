@@ -2,7 +2,9 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/bootstrap.php';
+init_piwigo_derivative_models();
 
+use PiwigoPrivacy\HttpException;
 use Tester\Assert;
 
 define('PWG_PRIVACY_TESTING', true);
@@ -10,11 +12,9 @@ define('ACCESS_ADMINISTRATOR', 3);
 define('ACCESS_GUEST', 1);
 define('EVENT_HANDLER_PRIORITY_NEUTRAL', 50);
 define('PHPWG_VERSION', '16.5.0');
-define('IMG_XXLARGE', 'xxlarge');
-define('IMG_CUSTOM', 'custom');
 
 $root = create_test_temp_dir('pwg_priv_adm_');
-mkdir($root . '/upload/2026', 0755, true);
+mkdir($root . '/upload/2026/pwg_representative', 0755, true);
 mkdir($root . '/_data/tmp', 0755, true);
 file_put_contents($root . '/upload/2026/vector.svg', '<svg xmlns="http://www.w3.org/2000/svg"/>');
 file_put_contents($root . '/_data/tmp/pwg_priv_0001.lock', 'lock1');
@@ -23,6 +23,16 @@ define('PHPWG_ROOT_PATH', $root . '/');
 
 $GLOBALS['pwg_event_handlers'] = [];
 $GLOBALS['removed_handlers'] = [];
+$GLOBALS['build_user_calls'] = [];
+$GLOBALS['build_user_return'] = [
+    'id' => 5,
+    'level' => 2,
+    'enabled_high' => 'false',
+    'forbidden_categories' => '10',
+    'need_update' => 'false',
+    'image_access_type' => 'NOT IN',
+    'image_access_list' => '',
+];
 $GLOBALS['conf'] = [
     'piwigo_privacy_mode' => 'php',
     'derivative_url_style' => 2,
@@ -32,7 +42,7 @@ $GLOBALS['conf'] = [
     'data_location' => '_data/',
 ];
 $GLOBALS['page'] = ['section' => 'categories'];
-$GLOBALS['user'] = ['id' => 1, 'level' => 8, 'enabled_high' => 'true'];
+$GLOBALS['user'] = ['id' => 1, 'level' => 8, 'enabled_high' => 'true', 'forbidden_categories' => ''];
 $GLOBALS['pwg_loaded_plugins'] = ['piwigo_privacy' => ['id' => 'piwigo_privacy', 'version' => '2.0.0']];
 
 class PluginMaintain
@@ -64,23 +74,18 @@ class pwg_image
 {
     public static function get_library(?string $library = null, ?string $ext = null): string|false { return 'gd'; }
 }
-final class SrcImage
-{
-    public function __construct(public array $i) {}
-    public function is_original(): bool { return true; }
-}
-final class DerivativeImage
-{
-    public static function get_one($t, $s): self { return new self(); }
-    public function same_as_source(): bool { return false; }
-}
 
 function check_status(int $lvl): void {}
 function is_admin(): bool { return ($GLOBALS['user']['id'] ?? 2) === 1; }
 function is_a_guest(): bool { return ($GLOBALS['user']['id'] ?? 2) === 2; }
-function get_boolean(mixed $v): bool { return $v === true || $v === 'true'; }
+function is_autorize_status(int $lvl): bool { return true; }
 function get_root_url(): string { return '/piwigo/'; }
 function get_absolute_root_url(bool $s = true): string { return 'https://gallery.example.com/piwigo/'; }
+function build_user(int $uid, bool $useCache = true): array
+{
+    $GLOBALS['build_user_calls'][] = [$uid, $useCache];
+    return $GLOBALS['build_user_return'];
+}
 function add_event_handler(string $event, callable|string $func, int $priority = 50): bool
 {
     $GLOBALS['pwg_event_handlers'][$event][$priority][] = $func;
@@ -97,6 +102,17 @@ function get_element_url_protection_handler(string $u, mixed $i): string { retur
 
 require_once __DIR__ . '/../main.inc.php';
 require_once __DIR__ . '/../maintain.class.php';
+
+// Helper to create a real small JPEG containing an APP1 EXIF marker with a GPS/camera tag
+$createExifJpeg = static function (string $destPath, int $w = 200, int $h = 150): void {
+    $im = imagecreatetruecolor($w, $h);
+    ob_start();
+    imagejpeg($im, null, 85);
+    $raw = (string) ob_get_clean();
+    $exifPayload = "Exif\x00\x00SecretCamGPS_40.4168N_3.7038W";
+    $app1 = "\xFF\xE1" . pack('n', strlen($exifPayload) + 2) . $exifPayload;
+    file_put_contents($destPath, substr($raw, 0, 2) . $app1 . substr($raw, 2));
+};
 
 // 1. Admin menu registration & hyphenated route rewrite (ISM-009)
 $_SERVER['SCRIPT_NAME'] = '/piwigo/plugins/piwigo_privacy-master/get.php';
@@ -130,9 +146,28 @@ pwg_privacy_on_init();
 Assert::contains(['get_src_image_url', 'get_src_image_url_protection_handler'], $GLOBALS['removed_handlers']);
 Assert::contains(['get_element_url', 'get_element_url_protection_handler'], $GLOBALS['removed_handlers']);
 
-// 4. pwg_privacy_on_section_init handles /pshare/<key>/download cleanly
-$_SERVER['REQUEST_URI'] = '/piwigo/pshare/ShareKey99ShareKey99ShareKey99/download';
+// 4. SEC-020: pwg_privacy_on_section_init works via $tokens[0]==='pshare' BEFORE $page['section'] is set!
+$GLOBALS['removed_handlers'] = [];
+$GLOBALS['page'] = ['section' => 'categories']; // pshare_section_init hasn't run yet at priority 30!
+$GLOBALS['tokens'] = ['pshare', str_repeat('ShareKey99', 3), 'download', 'f12'];
+$_SERVER['REQUEST_URI'] = '/piwigo/pshare/ShareKey99ShareKey99ShareKey99/download/f12';
+ini_set('session.save_path', sys_get_temp_dir());
+@session_start();
+Assert::same(PHP_SESSION_ACTIVE, session_status());
 pwg_privacy_on_section_init();
+Assert::notSame(PHP_SESSION_ACTIVE, session_status()); // session lock released on /download/f12!
+Assert::contains(['get_src_image_url', 'get_src_image_url_protection_handler'], $GLOBALS['removed_handlers']);
+Assert::contains(['get_element_url', 'get_element_url_protection_handler'], $GLOBALS['removed_handlers']);
+
+// SEC-020: Non-pshare $tokens does NOT remove handlers
+$GLOBALS['removed_handlers'] = [];
+$GLOBALS['tokens'] = ['categories'];
+$_SERVER['REQUEST_URI'] = '/piwigo/index.php?/categories';
+pwg_privacy_on_section_init();
+Assert::same([], $GLOBALS['removed_handlers']);
+
+// Restore pshare $page for hook tests below
+$GLOBALS['page'] = ['section' => 'pshare', 'pshare_key' => str_repeat('ShareKey99', 3)];
 
 // 5. Non-photo element URL & PDF/SVG loc_end_picture rewriting + ?pshare= + ?auth= (PWG-003)
 $elOut = pwg_privacy_plugin_replace_element_url('/piwigo/upload/2026/video.mp4', ['id' => 55, 'path' => './upload/2026/video.mp4']);
@@ -161,11 +196,46 @@ $maint->uninstall();
 Assert::false(is_file($root . '/_data/tmp/pwg_priv_0001.lock'));
 Assert::false(is_file($root . '/_data/tmp/pwg_priv_abcd.lock'));
 
-// 7. pwg_privacy_resolve_action_rel_path & pwg_privacy_harden_action_download offload check
+// 7. SEC-002: pwg_privacy_resolve_action_rel_path succeeds in-root and throws HttpException on missing file or escaping symlink!
 $resolvedRel = pwg_privacy_resolve_action_rel_path($root . '/upload/2026/vector.svg', $root . '/', pwg_privacy_get_config(true));
 Assert::same('./upload/2026/vector.svg', $resolvedRel);
-Assert::null(pwg_privacy_resolve_action_rel_path($root . '/upload/2026/missing.svg', $root . '/', pwg_privacy_get_config()));
 
+Assert::exception(
+    static fn () => pwg_privacy_resolve_action_rel_path($root . '/upload/2026/missing.svg', $root . '/', pwg_privacy_get_config()),
+    HttpException::class,
+    null,
+    404
+);
+
+$outsideSecret = create_test_temp_dir('pwg_adm_outside_') . '/db_secret.php';
+file_put_contents($outsideSecret, 'TOP_SECRET_DB_CREDS');
+$escapingLink = $root . '/upload/2026/escape_link.svg';
+symlink($outsideSecret, $escapingLink);
+Assert::exception(
+    static fn () => pwg_privacy_resolve_action_rel_path($escapingLink, $root . '/', pwg_privacy_get_config()),
+    HttpException::class,
+    null,
+    403
+);
+
+// SEC-002: pwg_privacy_harden_action_download fails closed on escaping symlink (403) and missing file (404) WITHOUT disclosing $file!
+$file = $escapingLink;
+$element_info = ['id' => 12, 'path' => './upload/2026/escape_link.svg', 'file' => 'escape_link.svg'];
+ob_start();
+pwg_privacy_harden_action_download();
+$symErrBody = ob_get_clean();
+Assert::same('Forbidden', $symErrBody);
+Assert::notContains($outsideSecret, (string) $symErrBody);
+
+$missingFile = $root . '/upload/2026/definitely_missing_secret_path.svg';
+$file = $missingFile;
+ob_start();
+pwg_privacy_harden_action_download();
+$missErrBody = ob_get_clean();
+Assert::same('Not Found', $missErrBody);
+Assert::notContains($missingFile, (string) $missErrBody);
+
+// Valid local file serves cleanly for admin
 $file = $root . '/upload/2026/vector.svg';
 $element_info = ['id' => 12, 'path' => './upload/2026/vector.svg', 'file' => 'vector.svg'];
 $_GET['download'] = '1';
@@ -230,15 +300,187 @@ require __DIR__ . '/../maintain.class.php';
 Assert::true(class_exists('piwigo_privacy_custom_maintain', false));
 unset($_SERVER['SCRIPT_NAME']);
 
-// 9. pwg_privacy_harden_action_download error catch branches (non-HD format 403 & disallowed serveFile ext 403) + loc_end_picture guards
-$GLOBALS['user'] = ['id' => 5, 'level' => 0, 'enabled_high' => 'false'];
-function is_admin_override_check(): bool { return false; }
+// 9. SEC-001 & SEC-035: user_init on action.php (including ACTION.PHP casing) rebuilds bypassed/null/stale user_cache
+Assert::false(pwg_privacy_is_action_script());
+$_SERVER['SCRIPT_NAME'] = '/piwigo/ACTION.PHP';
+Assert::true(pwg_privacy_is_action_script());
+$GLOBALS['user'] = ['id' => 5, 'level' => 2, 'enabled_high' => 'false', 'forbidden_categories' => null, 'need_update' => 'true'];
+$GLOBALS['page'] = ['user_use_cache' => false];
+$GLOBALS['build_user_calls'] = [];
+pwg_privacy_on_user_init();
+Assert::same([[5, true]], $GLOBALS['build_user_calls']);
+Assert::same('10', $GLOBALS['user']['forbidden_categories']);
+Assert::true($GLOBALS['page']['user_use_cache']);
+
+// Non-action script does not rebuild cache in pwg_privacy_on_user_init
+$_SERVER['SCRIPT_NAME'] = '/piwigo/index.php';
+$GLOBALS['build_user_calls'] = [];
+$GLOBALS['page'] = ['user_use_cache' => false];
+pwg_privacy_on_user_init();
+Assert::same([], $GLOBALS['build_user_calls']);
+
+// Admin skips cache rebuild on action.php
+$_SERVER['SCRIPT_NAME'] = '/piwigo/action.php';
+$GLOBALS['user'] = ['id' => 1, 'level' => 8, 'enabled_high' => 'true'];
+$GLOBALS['build_user_calls'] = [];
+pwg_privacy_on_user_init();
+Assert::same([], $GLOBALS['build_user_calls']);
+unset($_SERVER['SCRIPT_NAME']);
+
+// 10. SEC-001: pwg_privacy_harden_action_download fails closed for non-admins on bypassed/null/stale cache, empty allowlist, level mismatch, or image_access_list block
+$GLOBALS['conf']['piwigo_privacy_mode'] = 'php';
+unset($GLOBALS['conf']['piwigo_privacy_base_path']);
+pwg_privacy_get_config(true);
+$file = $root . '/upload/2026/vector.svg';
+$element_info = ['id' => 12, 'path' => './upload/2026/vector.svg', 'file' => 'vector.svg', 'level' => 0];
+
+$sec001Cases = [
+    'user_use_cache=false' => [
+        ['id' => 5, 'level' => 4, 'enabled_high' => 'false', 'forbidden_categories' => ''],
+        ['user_use_cache' => false],
+        $element_info,
+    ],
+    'null forbidden_categories' => [
+        ['id' => 5, 'level' => 4, 'enabled_high' => 'false', 'forbidden_categories' => null],
+        ['user_use_cache' => true],
+        $element_info,
+    ],
+    'stale need_update=true' => [
+        ['id' => 5, 'level' => 4, 'enabled_high' => 'false', 'forbidden_categories' => '', 'need_update' => 'true'],
+        ['user_use_cache' => true],
+        $element_info,
+    ],
+    'empty IN allowlist' => [
+        ['id' => 5, 'level' => 4, 'enabled_high' => 'false', 'forbidden_categories' => '', 'image_access_type' => 'IN', 'image_access_list' => ''],
+        ['user_use_cache' => true],
+        $element_info,
+    ],
+    'zero sentinel IN allowlist' => [
+        ['id' => 5, 'level' => 4, 'enabled_high' => 'false', 'forbidden_categories' => '', 'image_access_type' => 'IN', 'image_access_list' => '0'],
+        ['user_use_cache' => true],
+        $element_info,
+    ],
+    'level exceeds user level' => [
+        ['id' => 5, 'level' => 4, 'enabled_high' => 'false', 'forbidden_categories' => ''],
+        ['user_use_cache' => true],
+        ['id' => 12, 'path' => './upload/2026/vector.svg', 'file' => 'vector.svg', 'level' => 8],
+    ],
+    'IN allowlist excludes image id' => [
+        ['id' => 5, 'level' => 4, 'enabled_high' => 'false', 'forbidden_categories' => '', 'image_access_type' => 'IN', 'image_access_list' => '99'],
+        ['user_use_cache' => true],
+        $element_info,
+    ],
+    'NOT IN denylist excludes image id' => [
+        ['id' => 5, 'level' => 4, 'enabled_high' => 'false', 'forbidden_categories' => '', 'image_access_type' => 'NOT IN', 'image_access_list' => '12'],
+        ['user_use_cache' => true],
+        $element_info,
+    ],
+];
+foreach ($sec001Cases as $label => [$uCase, $pCase, $elCase]) {
+    $GLOBALS['user'] = $uCase;
+    $GLOBALS['page'] = $pCase;
+    $element_info = $elCase;
+    ob_start();
+    pwg_privacy_harden_action_download();
+    $denyOut = ob_get_clean();
+    Assert::same('Forbidden', $denyOut, 'Failed SEC-001 denial case: ' . $label);
+}
+
+// Positive SEC-001: Warm-cache authorized non-admin user CAN download allowed file via action.php
+$GLOBALS['user'] = ['id' => 5, 'level' => 4, 'enabled_high' => 'false', 'forbidden_categories' => '10', 'need_update' => 'false'];
+$GLOBALS['page'] = ['user_use_cache' => true];
+$element_info = ['id' => 12, 'path' => './upload/2026/vector.svg', 'file' => 'vector.svg', 'level' => 4];
+ob_start();
+pwg_privacy_harden_action_download();
+Assert::same('<svg xmlns="http://www.w3.org/2000/svg"/>', ob_get_clean());
+
+// 11. SEC-003: action.php strips EXIF/GPS metadata on part=e and high-res part=r for non-HD users, preserving raw bytes for HD admin!
+$exifJpg = $root . '/upload/2026/small_exif.jpg';
+$createExifJpeg($exifJpg, 200, 150);
+Assert::contains('SecretCamGPS', (string) file_get_contents($exifJpg));
+
+$GLOBALS['conf']['piwigo_privacy_strip_metadata'] = true;
+$GLOBALS['conf']['piwigo_privacy_mode'] = 'php';
+pwg_privacy_get_config(true);
+
+$GLOBALS['user'] = ['id' => 5, 'level' => 4, 'enabled_high' => 'false', 'forbidden_categories' => '', 'need_update' => 'false'];
+$GLOBALS['page'] = ['user_use_cache' => true];
+$file = $exifJpg;
+$element_info = ['id' => 20, 'path' => './upload/2026/small_exif.jpg', 'file' => 'small_exif.jpg', 'width' => 200, 'height' => 150, 'level' => 0];
+$_GET['part'] = 'e';
+$_GET['download'] = '1';
+ob_start();
+pwg_privacy_harden_action_download();
+$strippedBytes = (string) ob_get_clean();
+Assert::true(str_starts_with($strippedBytes, "\xFF\xD8\xFF"));
+Assert::notContains('SecretCamGPS', $strippedBytes);
+Assert::true(is_file($root . '/_data/i/upload/2026/small_exif-stripped.jpg'));
+
+// SEC-003: Also strips when show_exif=false even if piwigo_privacy_strip_metadata=false
+@unlink($root . '/_data/i/upload/2026/small_exif-stripped.jpg');
+$GLOBALS['conf']['piwigo_privacy_strip_metadata'] = false;
+$GLOBALS['conf']['show_exif'] = false;
+pwg_privacy_get_config(true);
+ob_start();
+pwg_privacy_harden_action_download();
+$strippedNoExifBytes = (string) ob_get_clean();
+Assert::true(str_starts_with($strippedNoExifBytes, "\xFF\xD8\xFF"));
+Assert::notContains('SecretCamGPS', $strippedNoExifBytes);
+
+// SEC-003: High-res part=r representative (small TIFF rep) ALSO strips EXIF for non-HD user!
+$repExifJpg = $root . '/upload/2026/pwg_representative/small_scan.jpg';
+$createExifJpeg($repExifJpg, 200, 150);
+$file = $repExifJpg;
+$element_info = ['id' => 21, 'path' => './upload/2026/small_scan.tif', 'file' => 'small_scan.tif', 'width' => 200, 'height' => 150, 'representative_ext' => 'jpg', 'level' => 0];
+$_GET['part'] = 'r';
+ob_start();
+pwg_privacy_harden_action_download();
+$strippedRepBytes = (string) ob_get_clean();
+Assert::true(str_starts_with($strippedRepBytes, "\xFF\xD8\xFF"));
+Assert::notContains('SecretCamGPS', $strippedRepBytes);
+Assert::true(is_file($root . '/_data/i/upload/2026/pwg_representative/small_scan-stripped.jpg'));
+
+// Positive SEC-003: HD Admin receives unmodified original EXIF-bearing JPEG!
+$GLOBALS['user'] = ['id' => 1, 'level' => 8, 'enabled_high' => 'true', 'forbidden_categories' => ''];
+$file = $exifJpg;
+$element_info = ['id' => 20, 'path' => './upload/2026/small_exif.jpg', 'file' => 'small_exif.jpg', 'width' => 200, 'height' => 150, 'level' => 0];
+$_GET['part'] = 'e';
+ob_start();
+pwg_privacy_harden_action_download();
+$adminOrigBytes = (string) ob_get_clean();
+Assert::contains('SecretCamGPS', $adminOrigBytes);
+unset($_GET['part'], $_GET['download']);
+
+// 12. SEC-038: pwg_privacy_get_config() fingerprint invalidates on all 4 newly added config keys
+$GLOBALS['conf']['piwigo_privacy_allow_whitespaces'] = false;
+$GLOBALS['conf']['piwigo_privacy_allow_special_chars'] = false;
+$GLOBALS['conf']['sync_chars_regex'] = '/^[a-zA-Z0-9-_.]+$/';
+$GLOBALS['conf']['derivatives_strip_metadata_threshold'] = 256000;
+$c0 = pwg_privacy_get_config(true);
+Assert::false($c0->allowWhitespaces);
+Assert::false($c0->allowSpecialChars);
+Assert::same(256000, $c0->stripMetadataThreshold);
+
+$GLOBALS['conf']['piwigo_privacy_allow_whitespaces'] = true;
+Assert::true(pwg_privacy_get_config()->allowWhitespaces);
+$GLOBALS['conf']['piwigo_privacy_allow_special_chars'] = true;
+Assert::true(pwg_privacy_get_config()->allowSpecialChars);
+$GLOBALS['conf']['sync_chars_regex'] = '/^[a-z0-9]+$/';
+Assert::same('/^[a-z0-9]+$/', pwg_privacy_get_config()->syncCharsRegex);
+$GLOBALS['conf']['derivatives_strip_metadata_threshold'] = 512000;
+Assert::same(512000, pwg_privacy_get_config()->stripMetadataThreshold);
+
+// 13. pwg_privacy_harden_action_download error catch branches (non-HD format 403 & disallowed serveFile ext 403) + loc_end_picture guards
+$GLOBALS['conf']['piwigo_privacy_mode'] = 'nginx';
+pwg_privacy_get_config(true);
+$GLOBALS['user'] = ['id' => 5, 'level' => 0, 'enabled_high' => 'false', 'forbidden_categories' => ''];
+$GLOBALS['page'] = ['user_use_cache' => true];
 $template->assign('current', 'not_an_array');
 pwg_privacy_on_end_picture();
 $template->assign('current', ['id' => 88, 'path' => '/piwigo/upload/2026/doc.pdf']);
 pwg_privacy_on_end_picture(); // rewriteUrls=false in nginx mode -> early return
 
-// Non-HD user requesting part=f in pwg_privacy_harden_action_download hits HD catch block (lines 302-310)
+// Non-HD user requesting part=f in pwg_privacy_harden_action_download hits HD catch block
 $_GET['part'] = 'f';
 ob_start();
 pwg_privacy_harden_action_download();
@@ -250,9 +492,69 @@ unset($_GET['part']);
 $badExtFile = $root . '/upload/2026/blocked.exe';
 file_put_contents($badExtFile, 'MZ');
 $file = $badExtFile;
+$element_info = ['id' => 12, 'path' => './upload/2026/blocked.exe', 'file' => 'blocked.exe', 'level' => 0];
 ob_start();
 pwg_privacy_harden_action_download();
 $errBody = ob_get_clean();
 Assert::same('Forbidden', $errBody);
+
+// SEC-001: Guest denied with 401 Access Denied when guest_access=false
+$GLOBALS['conf']['guest_access'] = false;
+pwg_privacy_get_config(true);
+$GLOBALS['user'] = ['id' => 2, 'level' => 0, 'enabled_high' => 'false', 'forbidden_categories' => ''];
+$file = $root . '/upload/2026/vector.svg';
+$element_info = ['id' => 12, 'path' => './upload/2026/vector.svg', 'file' => 'vector.svg', 'level' => 0];
+ob_start();
+pwg_privacy_harden_action_download();
+Assert::same('Access Denied', ob_get_clean());
+$GLOBALS['conf']['guest_access'] = true;
+
+// SEC-002: Remote sandboxed URL (.svg) still returns early cleanly with aligned sandbox CSP list
+$GLOBALS['user'] = ['id' => 1, 'level' => 8, 'enabled_high' => 'true', 'forbidden_categories' => ''];
+$file = 'https://cdn.example.com/remote.svg';
+pwg_privacy_harden_action_download();
+
+// SEC-003: Inline (non-download) stripped part=e preserves filename & corrupt JPEG fails closed with 500 (never raw fallback!)
+$GLOBALS['conf']['piwigo_privacy_mode'] = 'php';
+$GLOBALS['conf']['piwigo_privacy_strip_metadata'] = true;
+pwg_privacy_get_config(true);
+$GLOBALS['user'] = ['id' => 5, 'level' => 4, 'enabled_high' => 'false', 'forbidden_categories' => '', 'need_update' => 'false'];
+$GLOBALS['page'] = ['user_use_cache' => true];
+$_GET['part'] = 'e';
+unset($_GET['download']);
+$file = $exifJpg;
+$element_info = ['id' => 20, 'path' => './upload/2026/small_exif.jpg', 'file' => 'small_exif.jpg', 'width' => 200, 'height' => 150, 'level' => 0];
+ob_start();
+pwg_privacy_harden_action_download();
+Assert::notContains('SecretCamGPS', (string) ob_get_clean());
+
+$corruptJpg = $root . '/upload/2026/corrupt_exif.jpg';
+file_put_contents($corruptJpg, 'NOT_A_VALID_JPEG_DATA');
+$file = $corruptJpg;
+$element_info = ['id' => 22, 'path' => './upload/2026/corrupt_exif.jpg', 'file' => 'corrupt_exif.jpg', 'width' => 200, 'height' => 150, 'level' => 0];
+ob_start();
+pwg_privacy_harden_action_download();
+$corruptOut = (string) ob_get_clean();
+Assert::same('Unprocessable Content', $corruptOut);
+Assert::notContains('NOT_A_VALID_JPEG_DATA', $corruptOut);
+unset($_GET['part']);
+
+// SEC-035: Subprocess verifying user_init neutralizes action.php session_cache_limiter('public') on ACTION.PHP before gallery_locked!
+$mainIncReal = realpath(__DIR__ . '/../main.inc.php');
+$sec035Snippet = 'define("PHPWG_ROOT_PATH","./"); define("EVENT_HANDLER_PRIORITY_NEUTRAL",50); '
+    . 'session_cache_limiter("public"); '
+    . '$_SERVER["SCRIPT_NAME"] = "/piwigo/ACTION.PHP"; '
+    . 'function add_event_handler($e,$f,$p=50){} function is_admin(){return true;} '
+    . 'require ' . var_export($mainIncReal, true) . '; '
+    . 'pwg_privacy_on_user_init(); '
+    . 'echo "LIM=" . session_cache_limiter();';
+$sec035Proc = proc_open([PHP_BINARY, '-r', $sec035Snippet], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $sPipes);
+Assert::type('resource', $sec035Proc);
+$sOut = stream_get_contents($sPipes[1]);
+$sErr = stream_get_contents($sPipes[2]);
+fclose($sPipes[1]);
+fclose($sPipes[2]);
+Assert::same(0, proc_close($sec035Proc), (string) $sErr);
+Assert::same('LIM=', $sOut);
 
 

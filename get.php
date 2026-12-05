@@ -15,6 +15,20 @@ if (PHP_SAPI !== 'cli') {
     ob_start();
 }
 
+// SEC-011: Reject non-GET/HEAD requests before bootstrapping Piwigo common.inc.php or plugin hooks.
+$pwgPrivacyMethod = isset($_SERVER['REQUEST_METHOD']) && is_string($_SERVER['REQUEST_METHOD']) && trim($_SERVER['REQUEST_METHOD']) !== ''
+    ? strtoupper(trim($_SERVER['REQUEST_METHOD']))
+    : 'GET';
+if ($pwgPrivacyMethod !== 'GET' && $pwgPrivacyMethod !== 'HEAD') {
+    (new PiwigoPrivacy\MediaResponder())->sendError(
+        new PiwigoPrivacy\HttpException(405, 'Method Not Allowed'),
+        PiwigoPrivacy\Config::fromPiwigoConf([]),
+        '/',
+        $pwgPrivacyMethod
+    );
+    return;
+}
+
 define('PWG_PRIVACY_GATEKEEPER', true);
 
 PiwigoPrivacy\Authenticator::prepareSessionHeaders();
@@ -26,6 +40,28 @@ $pwgPrivacyBootState = PiwigoPrivacy\Authenticator::scrubBootstrapSuperglobals(
     $_SERVER
 );
 $GLOBALS['pwg_privacy_stateless_auth'] = $pwgPrivacyBootState['statelessAuthKey'];
+
+// SEC-011: Fail-closed pre-bootstrap shutdown guard covering fatal errors or stray exit() inside common.inc.php.
+$pwgPrivacyBootGuard = new class {
+    public bool $handedOff = false;
+};
+register_shutdown_function(static function () use ($pwgPrivacyBootGuard, $pwgPrivacyMethod): void {
+    if ($pwgPrivacyBootGuard->handedOff || headers_sent()) {
+        return;
+    }
+    while (($lvl = ob_get_level()) > 0) {
+        if (!@ob_end_clean() || ob_get_level() >= $lvl) {
+            break;
+        }
+    }
+    PiwigoPrivacy\Authenticator::releaseSessionLock(true, null);
+    (new PiwigoPrivacy\MediaResponder())->sendError(
+        new PiwigoPrivacy\HttpException(500, 'Internal Server Error'),
+        PiwigoPrivacy\Config::fromPiwigoConf([]),
+        '/',
+        $pwgPrivacyMethod
+    );
+});
 
 if (!defined('PHPWG_ROOT_PATH')) {
     $pwgRoot = '../../';
@@ -83,14 +119,18 @@ if (isset($pwg_loaded_plugins)
     && (function_exists('load_plugins') || $pwg_loaded_plugins !== [])
     && !isset($pwg_loaded_plugins[$pluginDirName])
 ) {
-    PiwigoPrivacy\Authenticator::releaseSessionLock(true, null);
+    $pwgPrivacyBootGuard->handedOff = true;
+    PiwigoPrivacy\Authenticator::releaseSessionLock(true, $pwgPrivacyBootState['hadSessionCookie']);
     $responder->sendError(
         new PiwigoPrivacy\HttpException(503, 'Plugin inactive'),
         $config,
-        $absoluteRootUrl
+        $absoluteRootUrl,
+        $pwgPrivacyMethod
     );
     return;
 }
+
+$pwgPrivacyBootGuard->handedOff = true;
 
 PiwigoPrivacy\FrontController::handle(
     $_SERVER,
@@ -101,5 +141,5 @@ PiwigoPrivacy\FrontController::handle(
     $absoluteRootUrl,
     null,
     $pwgPrivacyBootState['statelessAuthKey'],
-    null
+    $pwgPrivacyBootState['hadSessionCookie']
 );
