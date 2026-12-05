@@ -115,8 +115,7 @@ final class Config
             $instance->redirectHeader = null;
         }
 
-        $instance->internalPrefix = self::sanitizePathPrefix($conf['piwigo_privacy_internal_prefix'] ?? null, '/_pwg_priv/')
-            ?? '/_pwg_priv/';
+        $instance->internalPrefix = self::sanitizePathPrefix($conf['piwigo_privacy_internal_prefix'] ?? null, '/_pwg_priv/') ?? '/_pwg_priv/';
 
         $instance->externalUploadPrefix = self::sanitizePathPrefix($conf['piwigo_privacy_external_upload_prefix'] ?? null, null);
 

@@ -1325,6 +1325,176 @@ Assert::exception(
     422
 );
 
+// 24. Additional coverage for GIF edge inputs, EXIF Orientation-only JPEG, rename() failure, watermark error cleanup,
+// IMG_CUSTOM switch fallback sharpen, empty custom token, and trySwitchSource crop/watermark filtering
+// 24a. JPEG misnamed as .gif (non-GIF8 header), truncated 0x2C descriptor, truncated 0x21 extension, unknown 0x99 block
+$gifCases = [
+    'fake_jpg.gif' => $makeTestJpeg(20, 20),
+    'trunc_desc.gif' => 'GIF89a' . pack('vvCCC', 20, 20, 0x80, 0, 0) . "\x00\x00\x00\xFF\xFF\xFF\x2C\x00\x00",
+    'trunc_ext.gif' => 'GIF89a' . pack('vvCCC', 20, 20, 0x80, 0, 0) . "\x00\x00\x00\xFF\xFF\xFF\x21\xF9\x04",
+    'unk_blk.gif' => 'GIF89a' . pack('vvCCC', 20, 20, 0x80, 0, 0) . "\x00\x00\x00\xFF\xFF\xFF\x99",
+];
+foreach ($gifCases as $idx => $gBytes) {
+    $gRel = './upload/2026/' . $idx;
+    $gDeriv = './_data/i/upload/2026/' . substr($idx, 0, -4) . '-th.gif';
+    file_put_contents($root . substr($gRel, 1), $gBytes);
+    Assert::true(DerivativeGenerator::ensureGenerated(
+        DerivativeGenerator::parseRequestPath($gDeriv, $animBudgetCfg),
+        ['id' => 720, 'path' => $gRel, 'width' => 20, 'height' => 20, 'rotation' => 0],
+        $root . '/',
+        $animBudgetCfg,
+        static fn (string $p): pwg_image => new pwg_image($p)
+    )->generatedNow);
+}
+
+// 24b. JPEG with benign IFD0 Orientation=1 only (exif_read_data returns array with NO PII tags) -> exifReadDetectsMetadata returns false
+$orient1Tiff = "II\x2a\x00\x08\x00\x00\x00\x01\x00\x12\x01\x03\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00";
+$orient1Jpg = "\xFF\xD8\xFF\xE1" . pack('n', strlen("Exif\x00\x00" . $orient1Tiff) + 2) . "Exif\x00\x00" . $orient1Tiff . substr($jpegBytes, 2);
+file_put_contents($metaDerivPath, $orient1Jpg);
+touch($metaDerivPath, time() + 25);
+Assert::true(DerivativeGenerator::ensureGenerated(
+    $parsedMetaJpg,
+    ['id' => 601, 'path' => './upload/2026/meta_test.jpg', 'width' => 200, 'height' => 150, 'rotation' => 0],
+    $root . '/',
+    $stripForceCfg,
+    static fn (string $p): \PiwigoPrivacy\GdImageAdapter => new \PiwigoPrivacy\GdImageAdapter($p)
+)->generatedNow);
+
+// 24c. writeAndPromoteTemp() rename() failure (destination path is a directory -> EISDIR -> 500 + temp unlinked)
+$dirCollisionDeriv = $root . '/_data/i/upload/2026/rename_fail-th.jpg';
+mkdir($dirCollisionDeriv, 0755, true);
+file_put_contents($root . '/upload/2026/rename_fail.jpg', $jpegBytes);
+Assert::exception(
+    static fn () => DerivativeGenerator::ensureGenerated(
+        DerivativeGenerator::parseRequestPath('./_data/i/upload/2026/rename_fail-th.jpg', $cfg),
+        ['id' => 730, 'path' => './upload/2026/rename_fail.jpg', 'width' => 200, 'height' => 150, 'rotation' => 0],
+        $root . '/',
+        $cfg
+    ),
+    HttpException::class,
+    '%a?%Failed to move derivative into place%a?%',
+    500
+);
+Assert::same([], glob($root . '/_data/i/upload/2026/.tmp_*') ?: []);
+
+// 24d. Watermark compose returning false on tile #2 + throwing while $wmImage is open (cleanupTransformResources)
+$wmObj = ImageStdParams::get_watermark();
+$wmObj->file = 'upload/2026/wm.png';
+$wmObj->min_size = [100, 100];
+$wmObj->xrepeat = 2;
+$wmObj->yrepeat = 2;
+$wmObj->xpos = 50;
+$wmObj->ypos = 50;
+$wmObj->opacity = 50;
+$meParams = ImageStdParams::get_defined_type_map()[IMG_MEDIUM];
+$sqParams = ImageStdParams::get_defined_type_map()[IMG_SQUARE];
+$meParams->use_watermark = true;
+$sqParams->use_watermark = true;
+
+file_put_contents($root . '/upload/2026/wm_edge.jpg', $largeJpegBytes);
+$composeCalls = 0;
+Assert::true(DerivativeGenerator::ensureGenerated(
+    DerivativeGenerator::parseRequestPath('./_data/i/upload/2026/wm_edge-me.jpg', $cfg),
+    ['id' => 731, 'path' => './upload/2026/wm_edge.jpg', 'width' => 2400, 'height' => 1800, 'rotation' => 0],
+    $root . '/',
+    $cfg,
+    static function (string $p) use (&$composeCalls): pwg_image {
+        return new class($p, $composeCalls) extends pwg_image {
+            /** @var int */
+            private int $c;
+            public function __construct(string $p, int &$c) { parent::__construct($p); $this->c = &$c; }
+            public function compose(object $wm, int $x, int $y, int $op): bool { return (++$this->c) === 1; }
+        };
+    }
+)->generatedNow);
+
+// Also covers trySwitchSource cropped-target watermark skip ($useWatermark = true on IMG_SQUARE)
+Assert::true(DerivativeGenerator::ensureGenerated(
+    DerivativeGenerator::parseRequestPath('./_data/i/upload/2026/wm_edge-sq.jpg', $cfg),
+    ['id' => 731, 'path' => './upload/2026/wm_edge.jpg', 'width' => 2400, 'height' => 1800, 'rotation' => 0],
+    $root . '/',
+    $cfg
+)->generatedNow);
+
+// Throwing inside compose() exercises $wmImage cleanup in cleanupTransformResources()
+@unlink($root . '/_data/i/upload/2026/wm_edge-me.jpg');
+Assert::exception(
+    static fn () => DerivativeGenerator::ensureGenerated(
+        DerivativeGenerator::parseRequestPath('./_data/i/upload/2026/wm_edge-me.jpg', $cfg),
+        ['id' => 731, 'path' => './upload/2026/wm_edge.jpg', 'width' => 2400, 'height' => 1800, 'rotation' => 0],
+        $root . '/',
+        $cfg,
+        static fn (string $p): pwg_image => new class($p) extends pwg_image {
+            public function compose(object $wm, int $x, int $y, int $op): bool { throw new \RuntimeException('wm boom'); }
+        }
+    ),
+    \RuntimeException::class,
+    'wm boom'
+);
+$meParams->use_watermark = false;
+$sqParams->use_watermark = false;
+$wmObj->file = '';
+
+// 24e. IMG_CUSTOM switched-source fallback to applyCustomSharpen (L333) + cropped candidate filtering (L1239, L1246, L1251) + empty token (L1285)
+ImageStdParams::$custom['s80x60'] = time();
+ImageStdParams::$custom['e100x80'] = time();
+file_put_contents($root . '/upload/2026/sw_custom.jpg', $largeJpegBytes);
+file_put_contents($root . '/_data/i/upload/2026/sw_custom-me.jpg', $jpegBytes);
+touch($root . '/_data/i/upload/2026/sw_custom-me.jpg', time() + 20);
+Assert::true(DerivativeGenerator::ensureGenerated(
+    DerivativeGenerator::parseRequestPath('./_data/i/upload/2026/sw_custom-cu_s80x60.jpg', $cfg),
+    ['id' => 732, 'path' => './upload/2026/sw_custom.jpg', 'width' => 2400, 'height' => 1800, 'rotation' => 0],
+    $root . '/',
+    $cfg,
+    static function (string $p): pwg_image {
+        if (str_contains($p, 'sw_custom-me.jpg')) {
+            throw new \RuntimeException('corrupt intermediate');
+        }
+        return new pwg_image($p);
+    }
+)->generatedNow);
+
+Assert::true(DerivativeGenerator::ensureGenerated(
+    DerivativeGenerator::parseRequestPath('./_data/i/upload/2026/sw_custom-cu_e100x80.jpg', $cfg),
+    ['id' => 732, 'path' => './upload/2026/sw_custom.jpg', 'width' => 2400, 'height' => 1800, 'rotation' => 0],
+    $root . '/',
+    $cfg
+)->generatedNow);
+
+Assert::exception(
+    static fn () => DerivativeGenerator::parseRequestPath('./_data/i/upload/2026/sw_custom-cu__s80x60.jpg', $cfg),
+    HttpException::class,
+    '%a?%Empty custom sizing parameter%a?%',
+    400
+);
+
+// 24f. ensureImageLibraryLoaded() loads admin/include/image.class.php when pwg_image is absent (L147)
+$libRoot = $root . '/lib_load_root';
+mkdir($libRoot . '/admin/include', 0755, true);
+file_put_contents($libRoot . '/admin/include/image.class.php', "<?php class pwg_image { public static function get_library(): string { return 'gd'; } }\n");
+$libScript = $root . '/_data/tmp/lib_load_test.php';
+$libRootExport = var_export($libRoot . '/', true);
+file_put_contents($libScript, "<?php\nrequire_once {$autoloadExport2};\nPiwigoPrivacy\\DerivativeGenerator::ensureImageLibraryLoaded({$libRootExport});\necho class_exists('pwg_image', false) ? 'LOADED' : 'MISSING';\n");
+$libCmd = [PHP_BINARY];
+if (is_string($covOut2) && $covOut2 !== '' && is_string($covPrepend2) && is_file($covPrepend2)) {
+    $libCmd[] = '-d';
+    $libCmd[] = 'pcov.enabled=1';
+    $libCmd[] = '-d';
+    $libCmd[] = 'pcov.directory=' . realpath(__DIR__ . '/..');
+    $libCmd[] = '-d';
+    $libCmd[] = 'auto_prepend_file=' . $covPrepend2;
+}
+$libCmd[] = $libScript;
+$libProc = proc_open($libCmd, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $libPipes, null, $_ENV);
+Assert::type('resource', $libProc);
+$libOut = (string) stream_get_contents($libPipes[1]);
+$libErr = (string) stream_get_contents($libPipes[2]);
+fclose($libPipes[1]);
+fclose($libPipes[2]);
+Assert::same(0, proc_close($libProc), $libErr);
+Assert::same('LOADED', $libOut);
+
+
 
 
 

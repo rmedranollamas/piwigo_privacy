@@ -515,6 +515,15 @@ $rSlashName = new FakeResponse();
 $rSlashName->createResponder()->serveFile('./upload/2026/vector.svg', $root . '/', $phpCfg, ['REQUEST_METHOD' => 'GET'], false, null, '/', true);
 Assert::contains('download.svg', (string) $rSlashName->getHeader('Content-Disposition'));
 
+// .svgz in PHP streaming mode emits Content-Encoding: gzip and attachment + sandbox CSP
+$svgzPhpCfg = Config::fromPiwigoConf(['file_ext' => ['svgz', 'svg', 'jpg']]);
+$rSvgzPhp = new FakeResponse();
+$rSvgzPhp->createResponder()->serveFile('./upload/2026/icon.svgz', $root . '/', $svgzPhpCfg, ['REQUEST_METHOD' => 'GET']);
+Assert::same('gzip', $rSvgzPhp->getHeader('Content-Encoding'));
+Assert::contains('attachment;', (string) $rSvgzPhp->getHeader('Content-Disposition'));
+Assert::contains('sandbox', (string) $rSvgzPhp->getHeader('Content-Security-Policy'));
+
+
 
 
 

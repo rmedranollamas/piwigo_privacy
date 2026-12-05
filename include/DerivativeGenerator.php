@@ -526,12 +526,13 @@ final class DerivativeGenerator
             return null;
         }
 
-        if ($frames === 1 && ($extLower === 'gif' || $extLower === 'webp')) {
+        if ($extLower === 'gif' || $extLower === 'webp') {
             $perFramePixels = max(1, $diskW * $diskH);
             $maxFrames = max(1, (int) floor($maxSourcePixels / $perFramePixels));
-            $frames = $extLower === 'gif'
+            $parsedFrames = $extLower === 'gif'
                 ? self::countGifFrames($srcFullPath, $maxFrames)
                 : self::countWebpFrames($srcFullPath, $maxFrames);
+            $frames = max($frames, $parsedFrames);
         }
 
         return ['width' => $diskW, 'height' => $diskH, 'frames' => max(1, $frames)];

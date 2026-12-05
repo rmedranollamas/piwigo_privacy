@@ -403,6 +403,26 @@ Assert::same(
     ], $specialPhpCfg)->normalizedPath
 );
 
+// Direct sanitizeRelativePath() checks for invalid derivative dir and data_location collision
+Assert::exception(
+    static fn () => RequestParser::sanitizeRelativePath('upload/2026/a.jpg', $nginxCfg, true),
+    HttpException::class,
+    '%a?%Invalid derivative directory%a?%',
+    400
+);
+$overlapDataCfg = Config::fromPiwigoConf([
+    'piwigo_privacy_mode' => 'nginx',
+    'data_location' => 'upload/',
+    'upload_dir' => './galleries',
+]);
+Assert::exception(
+    static fn () => RequestParser::sanitizeRelativePath('upload/2026/a.jpg', $overlapDataCfg, false),
+    HttpException::class,
+    '%a?%Media root is not allowed%a?%',
+    400
+);
+
+
 
 
 

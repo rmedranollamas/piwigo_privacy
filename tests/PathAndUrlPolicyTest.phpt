@@ -161,5 +161,14 @@ Assert::same(
     ['https://gallery.tld/', 'upload/user@photo.jpg'],
     PathAndUrlPolicy::splitGalleryUrl('https://gallery.tld/upload/user@photo.jpg', './', 'https://gallery.tld/')
 );
+Assert::same(
+    [null, 'http://:80/upload/a.jpg'],
+    PathAndUrlPolicy::splitGalleryUrl('http://:80/upload/a.jpg', './', 'https://gallery.tld/')
+);
+Assert::same(
+    [null, 'https://gallery.tld/upload/a.jpg'],
+    PathAndUrlPolicy::splitGalleryUrl('https://gallery.tld/upload/a.jpg', './', 'http://:80/')
+);
+
 
 
