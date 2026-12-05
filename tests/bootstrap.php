@@ -20,7 +20,7 @@ Environment::setup();
 function create_test_temp_dir(string $prefix = 'pwg_priv_'): string
 {
     $dir = sys_get_temp_dir() . '/' . $prefix . bin2hex(random_bytes(5));
-    mkdir($dir, 0755, true);
+    mkdir($dir, 0700, true);
     register_shutdown_function(static function () use ($dir): void {
         if (!is_dir($dir)) {
             return;
@@ -275,16 +275,28 @@ function init_piwigo_derivative_models(): void
 
         final class ImageStdParams
         {
+            /** @var array<string, DerivativeParams> */
             public static array $type_map = [];
+            /** @var array<string, DerivativeParams> */
+            public static array $disabled_type_map = [];
+            /** @var array<string, int> */
             public static array $custom = [];
             public static int $quality = 95;
             public static ?WatermarkParams $watermark = null;
-            public static function resetDefaults(): void
+
+            /** @return list<string> */
+            public static function get_all_types(): array
             {
-                self::$watermark = new WatermarkParams();
-                self::$quality = 95;
-                self::$custom = [];
-                self::$type_map = [
+                return [
+                    IMG_SQUARE, IMG_THUMB, IMG_XXSMALL, IMG_XSMALL, IMG_SMALL,
+                    IMG_MEDIUM, IMG_LARGE, IMG_XLARGE, IMG_XXLARGE, IMG_3XLARGE, IMG_4XLARGE,
+                ];
+            }
+
+            /** @return array<string, DerivativeParams> */
+            public static function get_default_sizes(): array
+            {
+                $sizes = [
                     IMG_SQUARE  => new DerivativeParams(SizingParams::square(120)),
                     IMG_THUMB   => new DerivativeParams(SizingParams::classic(144, 144)),
                     IMG_XXSMALL => new DerivativeParams(SizingParams::classic(240, 240)),
@@ -294,23 +306,91 @@ function init_piwigo_derivative_models(): void
                     IMG_LARGE   => new DerivativeParams(SizingParams::classic(1008, 756)),
                     IMG_XLARGE  => new DerivativeParams(SizingParams::classic(1224, 918)),
                     IMG_XXLARGE => new DerivativeParams(SizingParams::classic(1656, 1242)),
+                    IMG_3XLARGE => new DerivativeParams(SizingParams::classic(2232, 1674)),
+                    IMG_4XLARGE => new DerivativeParams(SizingParams::classic(3000, 2250)),
                 ];
-                foreach (self::$type_map as $type => $p) {
+                foreach ($sizes as $type => $p) {
                     $p->type = $type;
                     $p->last_mod_time = 1700000000;
                 }
+                return $sizes;
             }
+
+            public static function resetDefaults(): void
+            {
+                self::$watermark = new WatermarkParams();
+                self::$quality = 95;
+                self::$custom = [];
+                $all = self::get_default_sizes();
+                // Matches Piwigo 16.5.0: IMG_3XLARGE and IMG_4XLARGE are defined in default sizes
+                // but disabled by default in $disabled_type_map.
+                self::$disabled_type_map = [
+                    IMG_3XLARGE => $all[IMG_3XLARGE],
+                    IMG_4XLARGE => $all[IMG_4XLARGE],
+                ];
+                unset($all[IMG_3XLARGE], $all[IMG_4XLARGE]);
+                self::$type_map = $all;
+            }
+
+            /** @return array<string, DerivativeParams> */
             public static function get_defined_type_map(): array { return self::$type_map; }
+
+            /** @return array<string, DerivativeParams> */
+            public static function get_disabled_type_map(): array { return self::$disabled_type_map; }
+
+            /** @return array<string, string> */
+            public static function get_undefined_type_map(): array
+            {
+                $allTypes = self::get_all_types();
+                $undefined = [];
+                for ($i = 0, $n = count($allTypes); $i < $n; $i++) {
+                    $toCheck = $allTypes[$i];
+                    if (!isset(self::$type_map[$toCheck])) {
+                        for ($j = $i - 1; $j >= 0; $j--) {
+                            $target = $allTypes[$j];
+                            if (isset(self::$type_map[$target])) {
+                                $undefined[$toCheck] = $target;
+                                break;
+                            }
+                        }
+                    }
+                }
+                return $undefined;
+            }
+
+            /** @return array<string, DerivativeParams> */
+            public static function get_all_type_map(): array
+            {
+                $all = self::$type_map;
+                foreach (self::get_undefined_type_map() as $type => $fallback) {
+                    $all[$type] = self::$type_map[$fallback];
+                }
+                return $all;
+            }
+
             public static function get_by_type(string $type): DerivativeParams
             {
-                return self::$type_map[$type] ?? self::$type_map[IMG_XXLARGE];
+                if (isset(self::$type_map[$type])) {
+                    return self::$type_map[$type];
+                }
+                $all = self::get_all_type_map();
+                if (isset($all[$type])) {
+                    return $all[$type];
+                }
+                if (isset(self::$disabled_type_map[$type])) {
+                    return self::$disabled_type_map[$type];
+                }
+                $defaults = self::get_default_sizes();
+                return $defaults[$type] ?? $defaults[IMG_XXLARGE];
             }
+
             public static function apply_global(DerivativeParams $params): void
             {
                 $wm = self::get_watermark();
                 $params->use_watermark = $wm->file !== ''
                     && ($wm->min_size[0] <= $params->sizing->ideal_size[0] || $wm->min_size[1] <= $params->sizing->ideal_size[1]);
             }
+
             public static function get_watermark(): WatermarkParams
             {
                 return self::$watermark ??= new WatermarkParams();
@@ -322,12 +402,16 @@ function init_piwigo_derivative_models(): void
     if (!class_exists('SrcImage', false)) {
         final class SrcImage
         {
+            public const IS_ORIGINAL = 0x01;
+            public const IS_MIMETYPE = 0x02;
+            public const DIM_NOT_GIVEN = 0x04;
+
             public int|string|null $id = null;
             public string $rel_path = '';
             public int $rotation = 0;
-            private int $orig;
-            private int $w;
-            private int $h;
+            private int $flags = 0;
+            /** @var array{0: int, 1: int}|null */
+            private ?array $size = null;
 
             /** @param array<string, mixed> $infos */
             public function __construct(array $infos)
@@ -340,35 +424,72 @@ function init_piwigo_derivative_models(): void
                 $path = isset($infos['path']) && is_scalar($infos['path']) ? (string) $infos['path'] : '';
                 $ext = strtolower(pathinfo($path, PATHINFO_EXTENSION));
                 if (in_array($ext, $picExts, true)) {
-                    $this->orig = 1;
+                    $this->flags |= self::IS_ORIGINAL;
                     $this->rel_path = $path;
+                } elseif (!empty($infos['representative_ext']) && is_scalar($infos['representative_ext'])) {
+                    $this->rel_path = original_to_representative($path, (string) $infos['representative_ext']);
                 } else {
-                    $this->orig = 0;
-                    $repExt = isset($infos['representative_ext']) && is_scalar($infos['representative_ext'])
-                        ? (string) $infos['representative_ext']
-                        : 'jpg';
-                    $this->rel_path = original_to_representative($path, $repExt);
+                    $this->flags |= self::IS_MIMETYPE;
+                    $this->rel_path = original_to_representative($path, 'jpg');
                 }
-                $this->w = isset($infos['width']) && is_numeric($infos['width']) ? (int) $infos['width'] : 4000;
-                $this->h = isset($infos['height']) && is_numeric($infos['height']) ? (int) $infos['height'] : 3000;
+
+                if (isset($infos['width'], $infos['height'])
+                    && is_numeric($infos['width'])
+                    && is_numeric($infos['height'])
+                ) {
+                    $w = (int) $infos['width'];
+                    $h = (int) $infos['height'];
+                    $this->rotation = isset($infos['rotation']) && is_numeric($infos['rotation'])
+                        ? ((int) $infos['rotation']) % 4
+                        : 0;
+                    if ($this->rotation % 2 !== 0) {
+                        [$w, $h] = [$h, $w];
+                    }
+                    $this->size = [$w, $h];
+                } elseif (!array_key_exists('width', $infos)) {
+                    $this->flags |= self::DIM_NOT_GIVEN;
+                }
             }
 
-            public function is_original(): int { return $this->orig; }
+            public function is_original(): int { return $this->flags & self::IS_ORIGINAL; }
+            public function is_mimetype(): int { return $this->flags & self::IS_MIMETYPE; }
+            public function has_size(): bool { return $this->size !== null; }
             public function get_path(): string { return './' . ltrim($this->rel_path, './'); }
-            /** @return array{0: int, 1: int} */
-            public function get_size(): array { return [$this->w, $this->h]; }
+            /** @return array{0: int, 1: int}|null */
+            public function get_size(): ?array { return $this->size; }
         }
 
         final class DerivativeImage
         {
             public bool $isSame;
-            public function __construct(public string $type, public SrcImage $src)
+            public string $type;
+
+            public function __construct(string|DerivativeParams $type, public SrcImage $src)
             {
-                $p = ImageStdParams::get_by_type($type);
+                $p = is_string($type) ? ImageStdParams::get_by_type($type) : $type;
+                $this->type = $p->type;
                 $s = $src->get_size();
-                $this->isSame = ($s[0] <= $p->max_width() && $s[1] <= $p->max_height());
+                $this->isSame = $s !== null
+                    && $p->is_identity($s)
+                    && !$p->will_watermark($s)
+                    && $src->rotation === 0;
             }
-            public static function get_one(string $type, SrcImage $src): self { return new self($type, $src); }
+
+            /** @param SrcImage|array<string, mixed> $src */
+            public static function get_one(string $type, SrcImage|array $src): ?self
+            {
+                $srcImg = $src instanceof SrcImage ? $src : new SrcImage($src);
+                $defined = ImageStdParams::get_defined_type_map();
+                if (isset($defined[$type])) {
+                    return new self($defined[$type], $srcImg);
+                }
+                $undefined = ImageStdParams::get_undefined_type_map();
+                if (isset($undefined[$type]) && isset($defined[$undefined[$type]])) {
+                    return new self($defined[$undefined[$type]], $srcImg);
+                }
+                return null;
+            }
+
             public function same_as_source(): bool { return $this->isSame; }
         }
     }

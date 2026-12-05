@@ -164,6 +164,11 @@ final class DerivativeParams
     public function max_height(): int { return 0; }
 
     /**
+     * @param array<int, int|float> $in_size
+     */
+    public function is_identity(array $in_size): bool { return false; }
+
+    /**
      * @param array<int, int|float> $out_size
      */
     public function will_watermark(array $out_size): bool { return false; }
@@ -188,9 +193,31 @@ final class ImageStdParams
     public static int $quality = 95;
 
     /**
+     * @return list<string>
+     */
+    public static function get_all_types(): array { return []; }
+
+    /**
+     * @return array<string, DerivativeParams>
+     */
+    public static function get_all_type_map(): array { return []; }
+
+    /**
      * @return array<string, DerivativeParams>
      */
     public static function get_defined_type_map(): array { return []; }
+
+    /**
+     * @return array<string, DerivativeParams>
+     */
+    public static function get_disabled_type_map(): array { return []; }
+
+    /**
+     * @return array<string, string>
+     */
+    public static function get_undefined_type_map(): array { return []; }
+
+    public static function get_by_type(string $type): DerivativeParams { return new DerivativeParams(SizingParams::classic(1, 1)); }
 
     public static function apply_global(DerivativeParams $params): void {}
 
@@ -199,6 +226,10 @@ final class ImageStdParams
 
 final class SrcImage
 {
+    public const IS_ORIGINAL = 0x01;
+    public const IS_MIMETYPE = 0x02;
+    public const DIM_NOT_GIVEN = 0x04;
+
     public int|string|null $id = null;
     public string $rel_path = '';
     public int $rotation = 0;
@@ -209,11 +240,39 @@ final class SrcImage
     public function __construct(array $infos) {}
 
     public function is_original(): int|bool { return 1; }
+
+    public function is_mimetype(): int|bool { return 0; }
+
+    public function has_size(): bool { return false; }
+
+    public function get_path(): string { return ''; }
+
+    public function get_url(): string { return ''; }
+
+    /**
+     * @return array{0: int, 1: int}|null
+     */
+    public function get_size(): ?array { return null; }
 }
 
 final class DerivativeImage
 {
+    public SrcImage $src_image;
+
+    public function __construct(string|DerivativeParams $type, SrcImage $src_image) { $this->src_image = $src_image; }
+
+    /**
+     * @return array<string, self>
+     */
+    public static function get_all(mixed $src_image): array { return []; }
+
     public static function get_one(string $type, mixed $src_image): ?self { return null; }
+
+    public function get_path(): string { return ''; }
+
+    public function get_url(): string { return ''; }
+
+    public function get_type(): string { return ''; }
 
     public function same_as_source(): bool { return false; }
 }
@@ -223,6 +282,12 @@ class pwg_image
     public string $library = 'gd';
 
     public function __construct(string $source_filepath, ?string $library = null) {}
+
+    public static function is_imagick(): bool { return false; }
+
+    public static function is_ext_imagick(): bool { return false; }
+
+    public static function is_gd(): bool { return true; }
 
     public static function get_library(?string $library = null, ?string $ext = null): string|false { return 'gd'; }
 
