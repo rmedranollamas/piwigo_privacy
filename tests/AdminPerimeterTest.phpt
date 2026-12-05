@@ -309,3 +309,65 @@ Assert::contains('/_pwg_priv_ext/upload/', $readme);
 Assert::contains('PLUGIN-DIR [1/4]', $readme);
 Assert::contains('enabled_high', $readme);
 Assert::contains('mount --bind', $readme);
+Assert::contains('#custom-paths-subfolders-symlinks--log-redaction', $readme);
+Assert::contains('## Custom Paths, Subfolders, Symlinks & Log Redaction', $readme);
+
+// Validate SEC-007 Apache <LocationMatch> directory/media regex extracted directly from README.md
+Assert::same(1, preg_match('/<LocationMatch "(\(\?i\)\^\/[^"]*upload[^"]*)">/', $readme, $lmDirMatch));
+$apacheDirRegex = '#' . $lmDirMatch[1] . '#';
+foreach ([
+    '/_data/i/upload/2026/a-me.jpg',
+    '/_data/logs/test.txt',
+    '/_data/templates_c/a.php',
+    '/_data/cache/entry',
+    '/_data/combined/evil.php',
+    '/_data/combined/',
+    '/_data',
+    '/_data/',
+    '/_Data/LOGS/test.txt',
+    '/upload/2026/a.jpg',
+    '/Upload/2026/a.jpg',
+    '/galleries/a.jpg',
+    '/local/config/database.inc.php',
+] as $blockedPath) {
+    Assert::same(1, preg_match($apacheDirRegex, $blockedPath), "Apache LocationMatch must deny {$blockedPath}");
+}
+foreach ([
+    '/_data/combined/app.css',
+    '/_data/combined/app.js',
+    '/plugins/piwigo_privacy/get.php',
+    '/index.php',
+] as $allowedPath) {
+    Assert::same(0, preg_match($apacheDirRegex, $allowedPath), "Apache LocationMatch must allow {$allowedPath}");
+}
+
+// Validate SEC-007 Apache <LocationMatch> i.php / /i / install / upgrade regex
+Assert::same(1, preg_match('/<LocationMatch "(\(\?i\)\^\/[^"]*install\\\.php[^"]*)">/', $readme, $lmScriptMatch));
+$apacheScriptRegex = '#' . $lmScriptMatch[1] . '#';
+foreach (['/i.php', '/i.php/upload/a.jpg', '/I.PHP', '/i', '/i/upload/a.jpg', '/install.php', '/upgrade.php', '/upgrade_feed.php'] as $blockedScript) {
+    Assert::same(1, preg_match($apacheScriptRegex, $blockedScript), "Apache script LocationMatch must deny {$blockedScript}");
+}
+foreach (['/index.php', '/identification.php', '/plugins/piwigo_privacy/get.php'] as $allowedScript) {
+    Assert::same(0, preg_match($apacheScriptRegex, $allowedScript), "Apache script LocationMatch must allow {$allowedScript}");
+}
+
+// Validate SEC-007 Apache webroot .htaccess RewriteRule parity extracted directly from README.md
+Assert::same(1, preg_match('/RewriteRule\s+(\^[^\s]*upload[^\s]*)\s+-\s+\[F,L,NC\]/', $readme, $rwDirMatch));
+$rewriteDirRegex = '#' . $rwDirMatch[1] . '#i';
+foreach ([
+    '_data/i/upload/2026/a-me.jpg',
+    '_data/logs/test.txt',
+    '_data/templates_c/a.php',
+    '_data/cache/entry',
+    '_data/combined/evil.php',
+    '_data',
+    '_data/',
+    'upload/2026/a.jpg',
+    'galleries/a.jpg',
+    'local/config/database.inc.php',
+] as $blockedRel) {
+    Assert::same(1, preg_match($rewriteDirRegex, $blockedRel), "Apache RewriteRule must deny {$blockedRel}");
+}
+foreach (['_data/combined/app.css', '_data/combined/app.js', 'plugins/piwigo_privacy/get.php', 'index.php'] as $allowedRel) {
+    Assert::same(0, preg_match($rewriteDirRegex, $allowedRel), "Apache RewriteRule must allow {$allowedRel}");
+}

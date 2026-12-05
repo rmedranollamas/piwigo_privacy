@@ -28,7 +28,7 @@ Enforces Piwigo user, group, album, privacy-level, HD resolution (`enabled_high`
 
 ## Installation (Nginx + Piwigo >= 16.5.0)
 
-1. Place this plugin in `plugins/piwigo_privacy`. PHP resolves renamed directories (such as `piwigo_privacy-master`) automatically, **but** if you use a non-default folder name you must also update all 4 `/plugins/piwigo_privacy/` references in [piwigo-nginx-site](piwigo-nginx-site) (see [Custom Paths, Subfolders & Renamed Plugin Directories](#custom-paths-subfolders--renamed-plugin-directories)). No Composer dependencies are required at runtime.
+1. Place this plugin in `plugins/piwigo_privacy`. PHP resolves renamed directories (such as `piwigo_privacy-master`) automatically, **but** if you use a non-default folder name you must also update all 4 `/plugins/piwigo_privacy/` references in [piwigo-nginx-site](piwigo-nginx-site) (see [Custom Paths, Subfolders, Symlinks & Log Redaction](#custom-paths-subfolders-symlinks--log-redaction)). No Composer dependencies are required at runtime.
 2. Activate **piwigo_privacy** in *Admin -> Plugins -> Manage*. All `$conf['derivative_url_style']` values (`0`, `1`, `2`) are supported.
    > [!IMPORTANT]
    > If you deactivate `piwigo_privacy` in Piwigo Admin while Nginx still routes `/upload/` to `get.php`, `get.php` **fails closed** with `503 Service Unavailable` (`Cache-Control: private, no-store`) until you either re-enable the plugin or remove the Nginx gatekeeper rules.
@@ -57,7 +57,7 @@ Add the following directives inside your Piwigo `<VirtualHost>` (if Piwigo is in
 ```apache
 # Block direct access to media directories, private _data subdirs (keeping _data/combined .css/.js),
 # and non-public Piwigo core/local directories.
-<LocationMatch "(?i)^/(?:upload|galleries|_data/(?!combined/[^/]+\.(?:css|js)$)|local|install|include|tools|doc|template-extension)(?:/|$)">
+<LocationMatch "(?i)^/(?:(?:upload|galleries|local|install|include|tools|doc|template-extension)(?:/|$)|_data(?:/(?!combined/[^/]+\.(?:css|js)$)|$))">
     Require all denied
 </LocationMatch>
 
@@ -87,7 +87,7 @@ Place this in Piwigo's webroot `.htaccess` (requires **`AllowOverride FileInfo L
 ```apache
 <IfModule mod_rewrite.c>
     RewriteEngine On
-    RewriteRule ^(?:upload|galleries|_data/i|_data/logs|local|install|include|tools|doc|template-extension)(?:/|$) - [F,L,NC]
+    RewriteRule ^(?:(?:upload|galleries|local|install|include|tools|doc|template-extension)(?:/|$)|_data(?:/(?!combined/[^/]+\.(?:css|js)$)|$)) - [F,L,NC]
     RewriteRule ^i(?:\.php)?(?:/|$) - [F,L,NC]
     RewriteRule ^(?:install|upgrade|upgrade_feed)\.php(?:/|$) - [F,L,NC]
 </IfModule>
