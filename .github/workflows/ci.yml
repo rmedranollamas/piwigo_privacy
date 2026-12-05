@@ -167,6 +167,7 @@ jobs:
           git -C "$PIWIGO_STAGE" checkout --quiet FETCH_HEAD
           test "$(git -C "$PIWIGO_STAGE" rev-parse HEAD)" = "$PIWIGO_COMMIT"
           rm -rf "$PIWIGO_STAGE/.git"
+          chmod 0755 "$PIWIGO_STAGE"
           sudo rm -rf /var/www/piwigo
           sudo mv "$PIWIGO_STAGE" /var/www/piwigo
 
