@@ -20,6 +20,21 @@ final class MediaResponder
         'svg', 'svgz', 'html', 'htm', 'xhtml', 'xht', 'shtml', 'xml', 'xsl', 'xslt', 'mathml', 'rdf', 'mht', 'mhtml', 'swf', 'pdf',
     ];
 
+    /** Active browser-rendered base MIME types forced to attachment + sandbox CSP (SEC-018). */
+    private const ACTIVE_ATTACHMENT_MIMES = [
+        'text/html',
+        'image/svg+xml',
+        'application/xhtml+xml',
+        'application/xml',
+        'text/xml',
+        'text/xsl',
+        'multipart/related',
+        'application/x-shockwave-flash',
+        'text/javascript',
+        'application/javascript',
+        'application/ecmascript',
+    ];
+
     /** @var array<string, string> */
     private const MIME_MAP = [
         // Images (modern 2026 formats included)
@@ -174,17 +189,26 @@ final class MediaResponder
             $internalUri = self::buildInternalRedirectPath($redirectRel, $redirectPrefix);
 
             $this->clearSessionCacheArtifacts();
-            $this->emitSecurityAndCacheHeaders($config, $ext, $cacheBuster);
+            $this->emitSecurityAndCacheHeaders($config, $ext, $mime, $cacheBuster);
             ($this->headerEmitter)('Content-Type: ' . $mime);
             if ($ext === 'svgz') {
                 ($this->headerEmitter)('Content-Encoding: gzip');
             }
-            $disposition = self::buildContentDisposition($downloadFilename ?? basename($relPath), $ext, $forceAttachment);
+            $disposition = self::buildContentDisposition(
+                $downloadFilename ?? self::utf8Basename($relPath),
+                $ext,
+                $mime,
+                $forceAttachment
+            );
             if ($disposition !== null) {
                 ($this->headerEmitter)('Content-Disposition: ' . $disposition);
             }
             ($this->headerEmitter)($config->redirectHeader . ': ' . $internalUri);
             return;
+        }
+
+        if (PHP_SAPI !== 'cli') {
+            @ini_set('zlib.output_compression', '0');
         }
 
         $fp = @fopen($realFullPath, 'rb');
@@ -211,7 +235,7 @@ final class MediaResponder
             $isHead = ($method === 'HEAD');
 
             $this->clearSessionCacheArtifacts();
-            $this->emitSecurityAndCacheHeaders($config, $ext, $cacheBuster);
+            $this->emitSecurityAndCacheHeaders($config, $ext, $mime, $cacheBuster);
             ($this->headerEmitter)('Last-Modified: ' . $lastModified);
             ($this->headerEmitter)('ETag: ' . $etag);
 
@@ -224,13 +248,18 @@ final class MediaResponder
             if ($ext === 'svgz') {
                 ($this->headerEmitter)('Content-Encoding: gzip');
             }
-            $disposition = self::buildContentDisposition($downloadFilename ?? basename($relPath), $ext, $forceAttachment);
+            $disposition = self::buildContentDisposition(
+                $downloadFilename ?? self::utf8Basename($relPath),
+                $ext,
+                $mime,
+                $forceAttachment
+            );
             if ($disposition !== null) {
                 ($this->headerEmitter)('Content-Disposition: ' . $disposition);
             }
             ($this->headerEmitter)('X-Accel-Buffering: no');
 
-            $baseMime = strtolower(trim(explode(';', $mime)[0]));
+            $baseMime = self::normalizeBaseMime($mime);
             $rangeSupported = ($ext !== 'svgz') && (
                 str_starts_with($baseMime, 'video/')
                 || str_starts_with($baseMime, 'audio/')
@@ -313,6 +342,8 @@ final class MediaResponder
 
     /**
      * Handles unauthorized or malformed access consistently without caching or redirect loops.
+     *
+     * @param array<mixed>|null $server
      */
     public function sendError(
         HttpException $e,
@@ -321,6 +352,7 @@ final class MediaResponder
         string $method = 'GET',
         ?string $currentUriPath = null,
         bool $isAjaxLoad = false,
+        ?array $server = null,
     ): void {
         self::drainOutputBuffers();
         $this->clearSessionCacheArtifacts();
@@ -331,8 +363,13 @@ final class MediaResponder
 
         $isHead = (strtoupper($method) === 'HEAD');
         $code = $e->statusCode;
+        $effectiveServer = $server ?? $_SERVER;
 
-        if ($config->defaultRedirect && !$isAjaxLoad && in_array($code, [401, 403], true)) {
+        if ($config->defaultRedirect
+            && !$isAjaxLoad
+            && !self::isApiOrXhrRequest($effectiveServer)
+            && in_array($code, [401, 403], true)
+        ) {
             $target = $this->resolveSafeRedirectTarget($config, $absoluteRootUrl, $currentUriPath);
             if ($target !== null) {
                 // Use 302 (never permanent 301) so logging in immediately restores real media.
@@ -513,26 +550,33 @@ final class MediaResponder
             ->format('D, d M Y H:i:s') . ' GMT';
     }
 
-    private static function buildContentDisposition(string $filename, string $ext, bool $forceAttachment): ?string
-    {
-        if (!$forceAttachment && !in_array($ext, self::ACTIVE_ATTACHMENT_EXTS, true)) {
+    private static function buildContentDisposition(
+        string $filename,
+        string $ext,
+        string $mime,
+        bool $forceAttachment,
+    ): ?string {
+        if (!$forceAttachment && !self::isActiveAttachmentType($ext, $mime)) {
             return null;
         }
 
-        $base = basename($filename);
-        $clean = (string) preg_replace('/[\x00-\x1F\x7F"\\\\\/]/', '_', $base);
+        $base = self::utf8Basename($filename);
+        if (mb_check_encoding($base, 'UTF-8')) {
+            $base = (string) (preg_replace('/[\x{0080}-\x{009F}\x{202A}-\x{202E}\x{2066}-\x{2069}]/u', '', $base) ?? $base);
+        } else {
+            $base = (string) (preg_replace('/[^\x20-\x7E]/', '_', $base) ?? $base);
+        }
+
+        $clean = (string) (preg_replace('/[\x00-\x1F\x7F"\\\\\/]/', '_', $base) ?? $base);
         if ($clean === '' || $clean === '.' || $clean === '..') {
             $clean = 'download' . ($ext !== '' ? '.' . $ext : '');
         }
-        $ascii = (string) preg_replace('/[^\x20-\x7E]/', '_', $clean);
-        if ($ascii === '') {
-            $ascii = 'download';
-        }
+        $ascii = (string) (preg_replace('/[^\x20-\x7E]/', '_', $clean) ?? $clean);
 
         return 'attachment; filename="' . $ascii . "\"; filename*=UTF-8''" . rawurlencode($clean);
     }
 
-    private function emitSecurityAndCacheHeaders(Config $config, string $ext, bool $cacheBuster): void
+    private function emitSecurityAndCacheHeaders(Config $config, string $ext, string $mime, bool $cacheBuster): void
     {
         $cacheControl = $cacheBuster ? 'private, no-store, max-age=0' : $config->cacheControl;
         ($this->headerEmitter)('Cache-Control: ' . $cacheControl);
@@ -541,9 +585,71 @@ final class MediaResponder
         ($this->headerEmitter)('Cross-Origin-Resource-Policy: ' . $config->corp);
         ($this->headerEmitter)('Referrer-Policy: same-origin');
 
-        if (in_array($ext, self::SANDBOXED_EXTS, true)) {
+        if (self::isSandboxedType($ext, $mime)) {
             ($this->headerEmitter)("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; sandbox");
         }
+    }
+
+    private static function normalizeBaseMime(string $mime): string
+    {
+        $semiPos = strpos($mime, ';');
+        $base = $semiPos !== false ? substr($mime, 0, $semiPos) : $mime;
+        return strtolower(trim($base));
+    }
+
+    private static function isActiveAttachmentType(string $ext, string $mime): bool
+    {
+        if (in_array($ext, self::ACTIVE_ATTACHMENT_EXTS, true)) {
+            return true;
+        }
+        $baseMime = self::normalizeBaseMime($mime);
+        return in_array($baseMime, self::ACTIVE_ATTACHMENT_MIMES, true)
+            || str_ends_with($baseMime, '+xml');
+    }
+
+    private static function isSandboxedType(string $ext, string $mime): bool
+    {
+        if (in_array($ext, self::SANDBOXED_EXTS, true) || self::isActiveAttachmentType($ext, $mime)) {
+            return true;
+        }
+        return self::normalizeBaseMime($mime) === 'application/pdf';
+    }
+
+    private static function utf8Basename(string $path): string
+    {
+        $normalized = str_replace('\\', '/', $path);
+        $trimmed = rtrim($normalized, '/');
+        if ($trimmed === '') {
+            return '';
+        }
+        $slashPos = strrpos($trimmed, '/');
+        return $slashPos !== false ? substr($trimmed, $slashPos + 1) : $trimmed;
+    }
+
+    /**
+     * @param array<mixed> $server
+     */
+    private static function isApiOrXhrRequest(array $server): bool
+    {
+        if (isset($server['HTTP_X_PIWIGO_API'])
+            && is_string($server['HTTP_X_PIWIGO_API'])
+            && trim($server['HTTP_X_PIWIGO_API']) !== ''
+        ) {
+            return true;
+        }
+        if (isset($server['HTTP_X_REQUESTED_WITH'])
+            && is_string($server['HTTP_X_REQUESTED_WITH'])
+            && strcasecmp(trim($server['HTTP_X_REQUESTED_WITH']), 'xmlhttprequest') === 0
+        ) {
+            return true;
+        }
+        if (isset($server['HTTP_SEC_FETCH_MODE'])
+            && is_string($server['HTTP_SEC_FETCH_MODE'])
+            && strcasecmp(trim($server['HTTP_SEC_FETCH_MODE']), 'cors') === 0
+        ) {
+            return true;
+        }
+        return false;
     }
 
     private function clearSessionCacheArtifacts(): void
@@ -637,9 +743,13 @@ final class MediaResponder
     ): ?string {
         $target = $config->defaultImage;
         if ($target === null) {
-            $target = rtrim($absoluteRootUrl, '/') . '/plugins/' . $config->pluginDirName . '/default.png';
+            $target = rtrim($absoluteRootUrl, '/') . '/plugins/' . rawurlencode($config->pluginDirName) . '/default.png';
         } else {
-            if (str_starts_with($target, '//') || preg_match('/[\x00-\x1F\x7F]/', $target) === 1) {
+            if (str_contains($target, '\\')
+                || str_starts_with($target, '//')
+                || preg_match('/[\x00-\x1F\x7F]/', $target) === 1
+                || $target !== trim($target, " \t\n\r\0\x0B")
+            ) {
                 return null;
             }
             if (preg_match('/^[a-zA-Z][a-zA-Z0-9+.-]*:/', $target) === 1) {
@@ -656,31 +766,61 @@ final class MediaResponder
             return $target;
         }
 
-        if ($currentUriPath !== null && $currentUriPath !== '' && $targetPath === $currentUriPath) {
-            return null;
-        }
-
-        // Never redirect into a protected direct-media path, i.php, or get.php (ISM-015).
-        $relFromBase = $targetPath;
-        $baseTrimmed = trim($config->basePath ?? '', '/');
-        if ($baseTrimmed !== '' && str_starts_with($relFromBase, '/' . $baseTrimmed . '/')) {
-            $relFromBase = substr($relFromBase, strlen('/' . $baseTrimmed));
-        }
-        $relCheck = ltrim($relFromBase, '/');
-
-        foreach ($config->getDirectMediaPrefixes() as $prefix) {
-            if (str_starts_with($relCheck, $prefix)) {
+        $normalizedTargetPath = self::normalizeRedirectPath($targetPath);
+        if ($currentUriPath !== null && $currentUriPath !== '') {
+            $normalizedCurrentPath = self::normalizeRedirectPath($currentUriPath);
+            if (strcasecmp($normalizedTargetPath, $normalizedCurrentPath) === 0) {
                 return null;
             }
         }
-        if (str_starts_with($relCheck, $config->derivativeDir)
-            || preg_match('#^i(?:\.php)?(?:/|$)#i', $relCheck) === 1
-            || preg_match('#^plugins/[^/]+/get\.php(?:/|$)#', $relCheck) === 1
+
+        // Never redirect into a protected direct-media path, i.php, action.php, or get.php (ISM-015, SEC-034).
+        $relFromBase = $normalizedTargetPath;
+        $baseTrimmed = trim($config->basePath ?? '', '/');
+        if ($baseTrimmed !== '') {
+            $basePrefix = '/' . $baseTrimmed . '/';
+            if (strncasecmp($relFromBase, $basePrefix, strlen($basePrefix)) === 0) {
+                $relFromBase = substr($relFromBase, strlen('/' . $baseTrimmed));
+            }
+        }
+        $relCheck = ltrim($relFromBase, '/');
+        if (preg_match('#^[1-9]\d*/(.+)$#', $relCheck, $legacyMatch) === 1) {
+            $relCheck = $legacyMatch[1];
+        }
+        $relCheckLower = strtolower($relCheck);
+
+        foreach ($config->getDirectMediaPrefixes() as $prefix) {
+            if (str_starts_with($relCheckLower, strtolower($prefix))) {
+                return null;
+            }
+        }
+        if (str_starts_with($relCheckLower, strtolower($config->derivativeDir))
+            || preg_match('#^i(?:\.php)?(?:/|$)#', $relCheckLower) === 1
+            || preg_match('#^action\.php(?:/|$)#', $relCheckLower) === 1
+            || preg_match('#^plugins/[^/]+/get\.php(?:/|$)#', $relCheckLower) === 1
         ) {
             return null;
         }
 
         return $target;
+    }
+
+    private static function normalizeRedirectPath(string $path): string
+    {
+        $decoded = rawurldecode($path);
+        $collapsed = (string) (preg_replace('#/+#', '/', $decoded) ?? $decoded);
+        $segments = [];
+        foreach (explode('/', ltrim($collapsed, '/')) as $seg) {
+            if ($seg === '' || $seg === '.') {
+                continue;
+            }
+            if ($seg === '..') {
+                array_pop($segments);
+                continue;
+            }
+            $segments[] = $seg;
+        }
+        return '/' . implode('/', $segments);
     }
 
     /**

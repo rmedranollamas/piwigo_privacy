@@ -163,4 +163,62 @@ require_once __DIR__ . '/../include/autoload.php';
 Assert::false(class_exists('UnrelatedVendor\\MissingClass'));
 Assert::false(class_exists('PiwigoPrivacy\\..\\EvilClass'));
 
+// SEC-034: Cache-Control tokenization (field-qualified private=, x-private, no-store-custom, quoted s-maxage, unclosed quotes)
+Assert::same(
+    'private, private="Set-Cookie", max-age=3600',
+    Config::fromPiwigoConf(['piwigo_privacy_cache_control' => 'private="Set-Cookie", max-age=3600'])->cacheControl
+);
+Assert::same(
+    'private, private="Set-Cookie, Authorization", max-age=60',
+    Config::fromPiwigoConf(['piwigo_privacy_cache_control' => 'private="Set-Cookie, Authorization", max-age=60'])->cacheControl
+);
+Assert::same(
+    'private, private="a\\"b", max-age=60',
+    Config::fromPiwigoConf(['piwigo_privacy_cache_control' => 'private="a\\"b", max-age=60'])->cacheControl
+);
+Assert::same(
+    'private, x-private, max-age=3600',
+    Config::fromPiwigoConf(['piwigo_privacy_cache_control' => 'x-private, max-age=3600'])->cacheControl
+);
+Assert::same(
+    'private, no-store-custom, max-age=3600',
+    Config::fromPiwigoConf(['piwigo_privacy_cache_control' => 'no-store-custom, max-age=3600'])->cacheControl
+);
+Assert::same(
+    'private, max-age=60',
+    Config::fromPiwigoConf(['piwigo_privacy_cache_control' => 'public, s-maxage="3600", max-age=60'])->cacheControl
+);
+Assert::same(
+    'PRIVATE, max-age=120',
+    Config::fromPiwigoConf(['piwigo_privacy_cache_control' => 'PRIVATE, max-age=120'])->cacheControl
+);
+Assert::same(
+    Config::DEFAULT_CACHE_CONTROL,
+    Config::fromPiwigoConf(['piwigo_privacy_cache_control' => 'private="unclosed, max-age=60'])->cacheControl
+);
+
+// SEC-034: CORP allowlist
+Assert::same('same-origin', Config::fromPiwigoConf(['piwigo_privacy_corp' => 'same-origin'])->corp);
+Assert::same('same-site', Config::fromPiwigoConf(['piwigo_privacy_corp' => 'SAME-SITE'])->corp);
+Assert::same('cross-origin', Config::fromPiwigoConf(['piwigo_privacy_corp' => 'cross-origin'])->corp);
+Assert::same(Config::DEFAULT_CORP, Config::fromPiwigoConf(['piwigo_privacy_corp' => 'unsafe-none'])->corp);
+
+// SEC-034: Path prefixes reject ?, #, \, .., whitespace; defaultImage rejects \
+foreach (['/_pwg?x=1', '/_pwg#frag', '/_pwg\\evil', '/_pwg/../etc', '/_pwg priv/'] as $badPrefix) {
+    $badPrefixCfg = Config::fromPiwigoConf([
+        'piwigo_privacy_internal_prefix' => $badPrefix,
+        'piwigo_privacy_external_upload_prefix' => $badPrefix,
+        'piwigo_privacy_base_path' => $badPrefix,
+    ]);
+    Assert::same('/_pwg_priv/', $badPrefixCfg->internalPrefix);
+    Assert::null($badPrefixCfg->externalUploadPrefix);
+    Assert::null($badPrefixCfg->basePath);
+}
+Assert::null(Config::fromPiwigoConf(['piwigo_privacy_default_image' => '/\\evil.com/denied.png'])->defaultImage);
+Assert::same(
+    'themes/default/denied.png',
+    Config::fromPiwigoConf(['piwigo_privacy_default_image' => 'themes/default/denied.png'])->defaultImage
+);
+
+
 

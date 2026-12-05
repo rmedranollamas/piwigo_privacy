@@ -60,6 +60,7 @@ final class ResolvedMedia
         bool $enabledHigh,
         bool $grantedViaPshare = false,
         bool $grantedViaAuthKey = false,
+        bool $isRepresentativeSource = false,
     ): self {
         return new self(
             self::KIND_STRIPPED_ORIGINAL,
@@ -72,7 +73,7 @@ final class ResolvedMedia
                 srcRelPath: $sourceRelPath,
                 derivativeRelPath: $strippedCacheRelPath,
                 ext: '.' . PathAndUrlPolicy::extension($sourceRelPath),
-                isRepresentativeSource: false,
+                isRepresentativeSource: $isRepresentativeSource,
                 isThemeOrPluginSource: false,
             ),
             $enabledHigh,

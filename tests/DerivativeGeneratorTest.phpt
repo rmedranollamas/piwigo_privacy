@@ -58,10 +58,11 @@ class pwg_image
     public function compose(object $wm, int $x, int $y, int $op): bool { self::$ops[] = ['compose', $x, $y, $op]; return true; }
     public function strip(): bool { self::$ops[] = ['strip']; return true; }
     public function set_compression_quality(int $q): bool { $this->writtenQuality = $q; self::$ops[] = ['quality', $q]; return true; }
-    public function write(string $path): void
+    public function write(string $path): bool
     {
         self::$ops[] = ['write', $path];
         file_put_contents($path, 'FAKEJPEG:' . $this->w . 'x' . $this->h . ':q' . $this->writtenQuality);
+        return true;
     }
     public function destroy(): void { self::$ops[] = ['destroy']; }
 }
@@ -95,10 +96,21 @@ mkdir($root . '/upload/2026/01/pwg_representative', 0755, true);
 mkdir($root . '/_data/i/upload/2026/01', 0755, true);
 mkdir($root . '/_data/tmp', 0755, true);
 
+$makeTestJpeg = static function (int $w, int $h): string {
+    $im = imagecreate($w, $h);
+    Assert::notSame(false, $im);
+    imagecolorallocate($im, 16, 32, 64);
+    ob_start();
+    imagejpeg($im, null, 50);
+    return (string) ob_get_clean();
+};
+$largeJpegBytes = $makeTestJpeg(2400, 1800);
+$repJpegBytes = $makeTestJpeg(640, 360);
+
 $srcImgPath = $root . '/upload/2026/01/photo.jpg';
 $repImgPath = $root . '/upload/2026/01/pwg_representative/vid.jpg';
-file_put_contents($srcImgPath, str_repeat('X', 100));
-file_put_contents($repImgPath, str_repeat('V', 100));
+file_put_contents($srcImgPath, $largeJpegBytes);
+file_put_contents($repImgPath, $repJpegBytes);
 touch($srcImgPath, 1700000005);
 touch($repImgPath, 1700000005);
 
@@ -222,7 +234,7 @@ Assert::same('./upload/2026/01/photo.jpg', $resCuNoop->relPath);
 // 7. ISM-4.1: Anchored suffix replacement in trySwitchSource() prevents cross-image poisoning,
 // preserves parent folder names containing '-me', and enables IMG_CUSTOM cascading.
 $poisonSrc = $root . '/upload/2026/01/photo-me.jpg';
-file_put_contents($poisonSrc, str_repeat('M', 100));
+file_put_contents($poisonSrc, $largeJpegBytes);
 touch($poisonSrc, 1700000005);
 // Plant a cached '-la' derivative belonging to a DIFFERENT photo ('photo-la.jpg')!
 $otherCached = $root . '/_data/i/upload/2026/01/photo-la-la.jpg';
@@ -246,7 +258,7 @@ mkdir($root . '/upload/2026/test-me', 0755, true);
 mkdir($root . '/_data/i/upload/2026/test-me', 0755, true);
 $dirSrc = $root . '/upload/2026/test-me/shot.jpg';
 $dir3x = $root . '/_data/i/upload/2026/test-me/shot-3x.jpg';
-file_put_contents($dirSrc, str_repeat('S', 100));
+file_put_contents($dirSrc, $largeJpegBytes);
 file_put_contents($dir3x, 'CACHED_3X');
 touch($dirSrc, 1700000005);
 touch($dir3x, 1700000010);
@@ -567,6 +579,548 @@ Assert::exception(
     \RuntimeException::class,
     'Open fail'
 );
+
+// 16. SEC-014: Empty or dot-prefixed source stems (e.g. '-me.png' -> '.png', '.secret-me.png') MUST reject 400
+foreach ([
+    './_data/i/themes/default/-me.png',
+    './_data/i/themes/default/.secret-me.png',
+    './_data/i/upload/2026/-th.jpg',
+    './_data/i/upload/2026/.hidden-th.jpg',
+] as $dotStemDeriv) {
+    Assert::exception(
+        static fn () => DerivativeGenerator::parseRequestPath($dotStemDeriv, $cfg),
+        HttpException::class,
+        null,
+        400
+    );
+}
+
+// 17. SEC-015: writeAndPromoteTemp() fails closed (500) on false return, 0-byte write, or exception,
+// never serves stale/EXIF-leaking cached files, and leaves zero orphan .tmp_* files!
+$sec15Src = $root . '/upload/2026/sec15.jpg';
+file_put_contents($sec15Src, $exifJpgBytes);
+touch($sec15Src, 1700000005);
+$sec15Deriv = $root . '/_data/i/upload/2026/sec15-th.jpg';
+file_put_contents($sec15Deriv, $exifJpgBytes); // Stale EXIF-leaking cached file
+touch($sec15Deriv, time() + 10);
+$parsedSec15 = DerivativeGenerator::parseRequestPath('./_data/i/upload/2026/sec15-th.jpg', $stripForceCfg);
+
+// 17a. write() returns false (as Piwigo pwg_image::write() can under imagick/ext_imagick)
+Assert::exception(
+    static fn () => DerivativeGenerator::ensureGenerated(
+        $parsedSec15,
+        ['id' => 501, 'path' => './upload/2026/sec15.jpg', 'width' => 200, 'height' => 150, 'rotation' => 0],
+        $root . '/',
+        $stripForceCfg,
+        static fn (string $p): object => new class($p) extends pwg_image {
+            public function write(string $path): bool
+            {
+                file_put_contents($path, 'PARTIAL');
+                return false;
+            }
+        }
+    ),
+    HttpException::class,
+    '%a?%Failed to write derivative%a?%',
+    500
+);
+Assert::same([], glob($root . '/_data/i/upload/2026/.tmp_*') ?: []);
+
+// 17b. write() creates a 0-byte file without throwing
+Assert::exception(
+    static fn () => DerivativeGenerator::ensureGenerated(
+        $parsedSec15,
+        ['id' => 501, 'path' => './upload/2026/sec15.jpg', 'width' => 200, 'height' => 150, 'rotation' => 0],
+        $root . '/',
+        $stripForceCfg,
+        static fn (string $p): object => new class($p) extends pwg_image {
+            public function write(string $path): bool
+            {
+                file_put_contents($path, '');
+                return true;
+            }
+        }
+    ),
+    HttpException::class,
+    '%a?%Failed to write derivative%a?%',
+    500
+);
+Assert::same([], glob($root . '/_data/i/upload/2026/.tmp_*') ?: []);
+
+// 17c. write() throws after writing partial temp file -> rethrows and unlinks orphan .tmp_*
+Assert::exception(
+    static fn () => DerivativeGenerator::ensureGenerated(
+        $parsedSec15,
+        ['id' => 501, 'path' => './upload/2026/sec15.jpg', 'width' => 200, 'height' => 150, 'rotation' => 0],
+        $root . '/',
+        $stripForceCfg,
+        static fn (string $p): object => new class($p) extends pwg_image {
+            public function write(string $path): bool
+            {
+                file_put_contents($path, 'ORPHAN_PARTIAL');
+                throw new \RuntimeException('Disk full mid-write');
+            }
+        }
+    ),
+    \RuntimeException::class,
+    'Disk full mid-write'
+);
+Assert::same([], glob($root . '/_data/i/upload/2026/.tmp_*') ?: []);
+
+// 18. SEC-016: Comprehensive cached metadata detection (JPEG XMP, IPTC APP13, non-GD COM, IFD0 Artist; PNG tEXt/eXIf; WebP EXIF/XMP)
+// plus positive cache-hit test on freshly GD-stripped JPEG (benign CREATOR: gd-jpeg COM banner)!
+$cleanGdJpgSrc = $root . '/upload/2026/meta_test.jpg';
+file_put_contents($cleanGdJpgSrc, $jpegBytes);
+touch($cleanGdJpgSrc, 1700000005);
+$parsedMetaJpg = DerivativeGenerator::parseRequestPath('./_data/i/upload/2026/meta_test-th.jpg', $stripForceCfg);
+$metaDerivPath = $root . '/_data/i/upload/2026/meta_test-th.jpg';
+
+$xmpPayload = "http://ns.adobe.com/xap/1.0/\x00<x:xmpmeta>GPS:37.77,-122.41</x:xmpmeta>";
+$xmpJpg = "\xFF\xD8\xFF\xE1" . pack('n', strlen($xmpPayload) + 2) . $xmpPayload . substr($jpegBytes, 2);
+
+$iptcPayload = "Photoshop 3.0\x008BIM\x04\x04\x00\x00\x00\x00";
+$iptcJpg = "\xFF\xD8\xFF\xED" . pack('n', strlen($iptcPayload) + 2) . $iptcPayload . substr($jpegBytes, 2);
+
+$comPayload = 'Secret photographer GPS note';
+$comJpg = "\xFF\xD8\xFF\xFE" . pack('n', strlen($comPayload) + 2) . $comPayload . substr($jpegBytes, 2);
+
+// IFD0 Artist (tag 0x013B)
+$artistTiff = "II\x2a\x00\x08\x00\x00\x00\x01\x00"
+    . "\x3b\x01\x02\x00\x06\x00\x00\x00\x1a\x00\x00\x00"
+    . "\x00\x00\x00\x00"
+    . "Alice\x00";
+$artistPayload = "Exif\x00\x00" . $artistTiff;
+$artistJpg = "\xFF\xD8\xFF\xE1" . pack('n', strlen($artistPayload) + 2) . $artistPayload . substr($jpegBytes, 2);
+
+foreach ([$xmpJpg, $iptcJpg, $comJpg, $artistJpg] as $leakingJpg) {
+    file_put_contents($metaDerivPath, $leakingJpg);
+    touch($metaDerivPath, time() + 10);
+    $resMeta = DerivativeGenerator::ensureGenerated(
+        $parsedMetaJpg,
+        ['id' => 601, 'path' => './upload/2026/meta_test.jpg', 'width' => 200, 'height' => 150, 'rotation' => 0],
+        $root . '/',
+        $stripForceCfg,
+        static fn (string $p): \PiwigoPrivacy\GdImageAdapter => new \PiwigoPrivacy\GdImageAdapter($p)
+    );
+    Assert::true($resMeta->generatedNow);
+}
+// Second call immediately after GD strip MUST be a cache hit (GD's own CREATOR: gd-jpeg COM banner does not loop!)
+$resMetaCached = DerivativeGenerator::ensureGenerated(
+    $parsedMetaJpg,
+    ['id' => 601, 'path' => './upload/2026/meta_test.jpg', 'width' => 200, 'height' => 150, 'rotation' => 0],
+    $root . '/',
+    $stripForceCfg,
+    static fn (string $p): \PiwigoPrivacy\GdImageAdapter => new \PiwigoPrivacy\GdImageAdapter($p)
+);
+Assert::false($resMetaCached->generatedNow);
+
+// PNG tEXt and eXIf chunk detection & regeneration
+$pngIm = imagecreatetruecolor(80, 60);
+ob_start();
+imagepng($pngIm);
+$cleanPngBytes = (string) ob_get_clean();
+$makePngChunk = static function (string $type, string $data): string {
+    return pack('N', strlen($data)) . $type . $data . pack('N', crc32($type . $data));
+};
+// Insert chunk right before final 12-byte IEND chunk
+$pngWithText = substr($cleanPngBytes, 0, -12) . $makePngChunk('tEXt', "Author\x00SecretAuthor") . substr($cleanPngBytes, -12);
+$pngWithExif = substr($cleanPngBytes, 0, -12) . $makePngChunk('eXIf', "MM\x00\x2a\x00\x00\x00\x08") . substr($cleanPngBytes, -12);
+
+$pngSrcPath = $root . '/upload/2026/meta_png.png';
+file_put_contents($pngSrcPath, $pngWithText);
+touch($pngSrcPath, 1700000005);
+$parsedMetaPng = DerivativeGenerator::parseRequestPath('./_data/i/upload/2026/meta_png-th.png', $stripForceCfg);
+$metaPngDeriv = $root . '/_data/i/upload/2026/meta_png-th.png';
+
+foreach ([$pngWithText, $pngWithExif] as $leakingPng) {
+    file_put_contents($metaPngDeriv, $leakingPng);
+    touch($metaPngDeriv, time() + 10);
+    $resPng = DerivativeGenerator::ensureGenerated(
+        $parsedMetaPng,
+        ['id' => 602, 'path' => './upload/2026/meta_png.png', 'width' => 80, 'height' => 60, 'rotation' => 0],
+        $root . '/',
+        $stripForceCfg,
+        static fn (string $p): \PiwigoPrivacy\GdImageAdapter => new \PiwigoPrivacy\GdImageAdapter($p)
+    );
+    Assert::true($resPng->generatedNow);
+    Assert::notContains('SecretAuthor', (string) file_get_contents($metaPngDeriv));
+}
+// Subsequent call hits clean PNG cache
+$resPngCached = DerivativeGenerator::ensureGenerated(
+    $parsedMetaPng,
+    ['id' => 602, 'path' => './upload/2026/meta_png.png', 'width' => 80, 'height' => 60, 'rotation' => 0],
+    $root . '/',
+    $stripForceCfg,
+    static fn (string $p): \PiwigoPrivacy\GdImageAdapter => new \PiwigoPrivacy\GdImageAdapter($p)
+);
+Assert::false($resPngCached->generatedNow);
+
+// WebP EXIF and XMP chunk detection & regeneration
+if (function_exists('imagewebp') && function_exists('imagecreatefromwebp')) {
+    ob_start();
+    imagewebp($pngIm, null, 80);
+    $cleanWebpBytes = (string) ob_get_clean();
+    $appendWebpChunk = static function (string $webp, string $fourCc, string $payload): string {
+        $pad = (strlen($payload) & 1) === 1 ? "\x00" : '';
+        $chunk = $fourCc . pack('V', strlen($payload)) . $payload . $pad;
+        $body = substr($webp, 8) . $chunk;
+        return 'RIFF' . pack('V', strlen($body)) . $body;
+    };
+    $webpWithExif = $appendWebpChunk($cleanWebpBytes, 'EXIF', "Exif\x00\x00SecretWebp");
+    $webpWithXmp = $appendWebpChunk($cleanWebpBytes, 'XMP ', '<x:xmpmeta>SecretXmp</x:xmpmeta>');
+
+    $webpSrcPath = $root . '/upload/2026/meta_webp.webp';
+    file_put_contents($webpSrcPath, $cleanWebpBytes);
+    touch($webpSrcPath, 1700000005);
+    $parsedMetaWebp = DerivativeGenerator::parseRequestPath('./_data/i/upload/2026/meta_webp-th.webp', $stripForceCfg);
+    $metaWebpDeriv = $root . '/_data/i/upload/2026/meta_webp-th.webp';
+
+    foreach ([$webpWithExif, $webpWithXmp] as $leakingWebp) {
+        file_put_contents($metaWebpDeriv, $leakingWebp);
+        touch($metaWebpDeriv, time() + 10);
+        $resWebpMeta = DerivativeGenerator::ensureGenerated(
+            $parsedMetaWebp,
+            ['id' => 603, 'path' => './upload/2026/meta_webp.webp', 'width' => 80, 'height' => 60, 'rotation' => 0],
+            $root . '/',
+            $stripForceCfg,
+            static fn (string $p): \PiwigoPrivacy\GdImageAdapter => new \PiwigoPrivacy\GdImageAdapter($p)
+        );
+        Assert::true($resWebpMeta->generatedNow);
+    }
+    $resWebpCached = DerivativeGenerator::ensureGenerated(
+        $parsedMetaWebp,
+        ['id' => 603, 'path' => './upload/2026/meta_webp.webp', 'width' => 80, 'height' => 60, 'rotation' => 0],
+        $root . '/',
+        $stripForceCfg,
+        static fn (string $p): \PiwigoPrivacy\GdImageAdapter => new \PiwigoPrivacy\GdImageAdapter($p)
+    );
+    Assert::false($resWebpCached->generatedNow);
+}
+
+// 19. SEC-016: ensureStrippedOriginal() enforces SAFE_RASTER_EXTS and applies EXIF orientation (Orientation=6 200x100 -> 100x200)
+$badStripMedia = \PiwigoPrivacy\ResolvedMedia::forStrippedOriginal(
+    './upload/2026/vector.svg',
+    './_data/i/upload/2026/vector-stripped.svg',
+    ['id' => 610, 'path' => './upload/2026/vector.svg'],
+    false
+);
+Assert::notNull($badStripMedia->parsedDerivative);
+Assert::false($badStripMedia->parsedDerivative->isRepresentativeSource);
+Assert::exception(
+    static fn () => DerivativeGenerator::ensureStrippedOriginal(
+        $badStripMedia->parsedDerivative,
+        ['id' => 610, 'path' => './upload/2026/vector.svg'],
+        $root . '/',
+        $stripForceCfg
+    ),
+    HttpException::class,
+    '%a?%Disallowed extension%a?%',
+    403
+);
+
+// Landscape 200x100 JPEG with EXIF Orientation=6 (90° CW -> rotation code 1 = 270° CCW in GD) + Make="SecretCam"
+$landIm = imagecreatetruecolor(200, 100);
+ob_start();
+imagejpeg($landIm, null, 85);
+$landJpg = (string) ob_get_clean();
+$tiffOrient6 = "II\x2a\x00\x08\x00\x00\x00\x02\x00"
+    . "\x0f\x01\x02\x00\x0a\x00\x00\x00\x26\x00\x00\x00"
+    . "\x12\x01\x03\x00\x01\x00\x00\x00\x06\x00\x00\x00"
+    . "\x00\x00\x00\x00"
+    . "SecretCam\x00";
+$orient6Payload = "Exif\x00\x00" . $tiffOrient6;
+$orient6Jpg = "\xFF\xD8\xFF\xE1" . pack('n', strlen($orient6Payload) + 2) . $orient6Payload . substr($landJpg, 2);
+
+$orient6Path = $root . '/upload/2026/small_orient6.jpg';
+file_put_contents($orient6Path, $orient6Jpg);
+touch($orient6Path, 1700000005);
+
+$stripMediaO6 = \PiwigoPrivacy\ResolvedMedia::forStrippedOriginal(
+    './upload/2026/small_orient6.jpg',
+    './_data/i/upload/2026/small_orient6-stripped.jpg',
+    ['id' => 611, 'path' => './upload/2026/small_orient6.jpg', 'width' => 200, 'height' => 100, 'rotation' => 1],
+    false
+);
+Assert::notNull($stripMediaO6->parsedDerivative);
+$resStripO6 = DerivativeGenerator::ensureStrippedOriginal(
+    $stripMediaO6->parsedDerivative,
+    ['id' => 611, 'path' => './upload/2026/small_orient6.jpg', 'width' => 200, 'height' => 100, 'rotation' => 1],
+    $root . '/',
+    $stripForceCfg,
+    static fn (string $p): \PiwigoPrivacy\GdImageAdapter => new \PiwigoPrivacy\GdImageAdapter($p)
+);
+Assert::true($resStripO6->generatedNow);
+$strippedO6Full = $root . '/_data/i/upload/2026/small_orient6-stripped.jpg';
+$o6Dims = getimagesize($strippedO6Full);
+Assert::type('array', $o6Dims);
+Assert::same(100, $o6Dims[0]); // Rotated from 200x100 -> 100x200!
+Assert::same(200, $o6Dims[1]);
+Assert::notContains('SecretCam', (string) file_get_contents($strippedO6Full));
+
+// Re-seeding stripped cache with leaking XMP triggers regeneration in ensureStrippedOriginal()
+file_put_contents($strippedO6Full, $xmpJpg);
+touch($strippedO6Full, time() + 10);
+$resStripO6Regen = DerivativeGenerator::ensureStrippedOriginal(
+    $stripMediaO6->parsedDerivative,
+    ['id' => 611, 'path' => './upload/2026/small_orient6.jpg', 'width' => 200, 'height' => 100, 'rotation' => 1],
+    $root . '/',
+    $stripForceCfg,
+    static fn (string $p): \PiwigoPrivacy\GdImageAdapter => new \PiwigoPrivacy\GdImageAdapter($p)
+);
+Assert::true($resStripO6Regen->generatedNow);
+
+// 20. SEC-017: Fail-closed 422 on unknown/corrupt headers, disk dims exceeding budget despite smaller DB dims,
+// representative isRepresentativeSource propagation, animated GIF/WebP frame budgets, and Imagick::pingImage() subprocess!
+$corruptHeicCfg = Config::fromPiwigoConf([
+    'piwigo_privacy_mode' => 'nginx',
+    'picture_ext' => ['jpg', 'png', 'gif', 'webp', 'heic'],
+]);
+$corruptSrc = $root . '/upload/2026/unreadable.heic';
+file_put_contents($corruptSrc, 'NOT_A_VALID_HEIC_HEADER');
+$parsedCorrupt = DerivativeGenerator::parseRequestPath('./_data/i/upload/2026/unreadable-th.heic', $corruptHeicCfg);
+Assert::exception(
+    static fn () => DerivativeGenerator::ensureGenerated(
+        $parsedCorrupt,
+        ['id' => 701, 'path' => './upload/2026/unreadable.heic', 'width' => null, 'height' => null],
+        $root . '/',
+        $corruptHeicCfg
+    ),
+    HttpException::class,
+    '%a?%Unable to determine source image dimensions%a?%',
+    422
+);
+
+// Disk dimensions (200x150 = 30,000 px) exceed maxSourcePixels (10,000) even when DB claims 50x50!
+$diskOverBudgetCfg = Config::fromPiwigoConf([
+    'piwigo_privacy_mode' => 'nginx',
+    'piwigo_privacy_max_source_pixels' => 10000,
+    'picture_ext' => ['jpg', 'png', 'gif', 'webp'],
+]);
+$diskMismatchSrc = $root . '/upload/2026/disk_big.jpg';
+file_put_contents($diskMismatchSrc, $jpegBytes); // Real 200x150 = 30,000 px
+$parsedDiskMismatch = DerivativeGenerator::parseRequestPath('./_data/i/upload/2026/disk_big-th.jpg', $diskOverBudgetCfg);
+Assert::exception(
+    static fn () => DerivativeGenerator::ensureGenerated(
+        $parsedDiskMismatch,
+        ['id' => 702, 'path' => './upload/2026/disk_big.jpg', 'width' => 50, 'height' => 50, 'rotation' => 0],
+        $root . '/',
+        $diskOverBudgetCfg
+    ),
+    HttpException::class,
+    '%a?%exceed safety limit%a?%',
+    422
+);
+
+// ResolvedMedia::forStrippedOriginal(..., isRepresentativeSource: true) propagates representative flag and checks representative disk dims
+$repStripMedia = \PiwigoPrivacy\ResolvedMedia::forStrippedOriginal(
+    './upload/2026/pwg_representative/clip.jpg',
+    './_data/i/upload/2026/pwg_representative/clip-stripped.jpg',
+    ['id' => 703, 'path' => './upload/2026/clip.tif', 'width' => 50, 'height' => 50],
+    false,
+    false,
+    false,
+    true
+);
+Assert::notNull($repStripMedia->parsedDerivative);
+Assert::true($repStripMedia->parsedDerivative->isRepresentativeSource);
+Assert::exception(
+    static fn () => DerivativeGenerator::ensureStrippedOriginal(
+        $repStripMedia->parsedDerivative,
+        ['id' => 703, 'path' => './upload/2026/clip.tif', 'width' => 50, 'height' => 50],
+        $root . '/',
+        $diskOverBudgetCfg
+    ),
+    HttpException::class,
+    '%a?%exceed safety limit%a?%',
+    422
+);
+
+// Multi-frame animated GIF budget enforcement (20x20 per frame = 400 px, 10 frames = 4000 px > 2000 limit!)
+$makeAnimGif = static function (int $w, int $h, int $frames): string {
+    // Minimal valid GIF89a with 2-color Global Color Table and $frames 1x1-coded image descriptors
+    $gif = 'GIF89a' . pack('vvCCC', $w, $h, 0x80, 0, 0) . "\x00\x00\x00\xFF\xFF\xFF";
+    for ($f = 0; $f < $frames; $f++) {
+        // Graphic Control Extension (0x21 0xF9) + Image Descriptor (0x2C) with minimal LZW block
+        $gif .= "\x21\xF9\x04\x04\x0A\x00\x00\x00";
+        $gif .= "\x2C" . pack('vvvvC', 0, 0, 1, 1, 0) . "\x02\x02\x4C\x01\x00";
+    }
+    return $gif . "\x3B";
+};
+$animBudgetCfg = Config::fromPiwigoConf([
+    'piwigo_privacy_mode' => 'nginx',
+    'piwigo_privacy_max_source_pixels' => 2000,
+    'picture_ext' => ['jpg', 'png', 'gif', 'webp'],
+]);
+$animGifBig = $root . '/upload/2026/anim_big.gif';
+file_put_contents($animGifBig, $makeAnimGif(20, 20, 10));
+$parsedAnimGifBig = DerivativeGenerator::parseRequestPath('./_data/i/upload/2026/anim_big-th.gif', $animBudgetCfg);
+Assert::exception(
+    static fn () => DerivativeGenerator::ensureGenerated(
+        $parsedAnimGifBig,
+        ['id' => 704, 'path' => './upload/2026/anim_big.gif', 'width' => 20, 'height' => 20, 'rotation' => 0],
+        $root . '/',
+        $animBudgetCfg
+    ),
+    HttpException::class,
+    '%a?%exceed safety limit%a?%',
+    422
+);
+
+// Small 2-frame GIF (20x20x2 = 800 <= 2000) passes budget check
+$animGifOk = $root . '/upload/2026/anim_ok.gif';
+file_put_contents($animGifOk, $makeAnimGif(20, 20, 2));
+$parsedAnimGifOk = DerivativeGenerator::parseRequestPath('./_data/i/upload/2026/anim_ok-th.gif', $animBudgetCfg);
+$resAnimGifOk = DerivativeGenerator::ensureGenerated(
+    $parsedAnimGifOk,
+    ['id' => 705, 'path' => './upload/2026/anim_ok.gif', 'width' => 20, 'height' => 20, 'rotation' => 0],
+    $root . '/',
+    $animBudgetCfg
+);
+Assert::true($resAnimGifOk->generatedNow);
+
+// Multi-frame animated WebP (ANMF chunks exceeding pixel budget: 80x60 = 4800 px x 3 frames = 14400 > 10000)
+if (function_exists('imagewebp')) {
+    ob_start();
+    imagewebp($pngIm, null, 80);
+    $baseWebp = (string) ob_get_clean();
+    $anmfChunk = 'ANMF' . pack('V', 4) . "\x00\x00\x00\x00";
+    $animWebpBody = substr($baseWebp, 8) . $anmfChunk . $anmfChunk . $anmfChunk;
+    $animWebp = 'RIFF' . pack('V', strlen($animWebpBody)) . $animWebpBody;
+    $animWebpPath = $root . '/upload/2026/anim_big.webp';
+    file_put_contents($animWebpPath, $animWebp);
+    $parsedAnimWebp = DerivativeGenerator::parseRequestPath('./_data/i/upload/2026/anim_big-th.webp', $diskOverBudgetCfg);
+    Assert::exception(
+        static fn () => DerivativeGenerator::ensureGenerated(
+            $parsedAnimWebp,
+            ['id' => 706, 'path' => './upload/2026/anim_big.webp', 'width' => 80, 'height' => 60, 'rotation' => 0],
+            $root . '/',
+            $diskOverBudgetCfg
+        ),
+        HttpException::class,
+        '%a?%exceed safety limit%a?%',
+        422
+    );
+}
+
+// Subprocess test verifying Imagick::pingImage() multi-frame + HEIC pixel budget enforcement (when ext-imagick is present)
+if (!class_exists(\Imagick::class, false)) {
+    $imScript = $root . '/_data/tmp/imagick_budget_test.php';
+    $autoloadExport = var_export(realpath(__DIR__ . '/../include/autoload.php'), true);
+    $rootExport = var_export($root . '/', true);
+    file_put_contents($imScript, <<<PHP
+<?php
+declare(strict_types=1);
+require_once {$autoloadExport};
+define('IMG_THUMB', 'thumb');
+define('IMG_CUSTOM', 'custom');
+function derivative_to_url(string \$t): string { return substr(\$t, 0, 2); }
+final class SizingParams {
+    public function __construct(public array \$ideal_size, public float \$max_crop = 0.0, public ?array \$min_size = null) {}
+    public static function classic(int \$w, int \$h): self { return new self([\$w, \$h]); }
+}
+final class DerivativeParams {
+    public string \$type = IMG_THUMB;
+    public int \$last_mod_time = 0;
+    public bool \$use_watermark = false;
+    public float \$sharpen = 0.0;
+    public function __construct(public SizingParams \$sizing) {}
+}
+final class ImageStdParams {
+    public static array \$custom = [];
+    public static int \$quality = 95;
+    public static function get_defined_type_map(): array { return [IMG_THUMB => new DerivativeParams(SizingParams::classic(144, 144))]; }
+}
+
+class Imagick {
+    public static int \$w = 1000;
+    public static int \$h = 1000;
+    public static int \$frames = 5;
+    public function pingImage(string \$p): bool { return true; }
+    public function getImageWidth(): int { return self::\$w; }
+    public function getImageHeight(): int { return self::\$h; }
+    public function getNumberImages(): int { return self::\$frames; }
+    public function clear(): bool { return true; }
+}
+
+\$cfg = PiwigoPrivacy\Config::fromPiwigoConf([
+    'piwigo_privacy_mode' => 'nginx',
+    'piwigo_privacy_max_source_pixels' => 2_000_000,
+    'picture_ext' => ['heic'],
+]);
+\$parsed = PiwigoPrivacy\DerivativeGenerator::parseRequestPath('./_data/i/upload/2026/unreadable-th.heic', \$cfg);
+try {
+    PiwigoPrivacy\DerivativeGenerator::ensureGenerated(
+        \$parsed,
+        ['id' => 707, 'path' => './upload/2026/unreadable.heic', 'width' => 100, 'height' => 100],
+        {$rootExport},
+        \$cfg
+    );
+    echo 'UNEXPECTED_PASS';
+    exit(1);
+} catch (PiwigoPrivacy\HttpException \$e) {
+    echo \$e->statusCode . ':' . \$e->getMessage();
+}
+PHP);
+    $imCmd = [PHP_BINARY];
+    $covOut = getenv('PWG_COV_OUT_DIR');
+    $covPrepend = getenv('PWG_COV_PREPEND');
+    if (is_string($covOut) && $covOut !== '' && is_string($covPrepend) && is_file($covPrepend)) {
+        $imCmd[] = '-d';
+        $imCmd[] = 'pcov.enabled=1';
+        $imCmd[] = '-d';
+        $imCmd[] = 'pcov.directory=' . realpath(__DIR__ . '/..');
+        $imCmd[] = '-d';
+        $imCmd[] = 'auto_prepend_file=' . $covPrepend;
+    }
+    $imCmd[] = $imScript;
+    $proc = proc_open($imCmd, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, null, $_ENV);
+    Assert::type('resource', $proc);
+    $imOut = (string) stream_get_contents($pipes[1]);
+    $imErr = (string) stream_get_contents($pipes[2]);
+    fclose($pipes[1]);
+    fclose($pipes[2]);
+    $imRc = proc_close($proc);
+    Assert::same(0, $imRc, $imErr);
+    Assert::same('422:Source image dimensions exceed safety limit', $imOut);
+}
+
+// 21. SEC-016: ensureStrippedOriginal() mirrored EXIF orientations (2 = flip h, 4 = flip v) & cache hit
+foreach ([2, 4] as $mirrorOrient) {
+    $tiffM = "II\x2a\x00\x08\x00\x00\x00\x01\x00"
+        . "\x12\x01\x03\x00\x01\x00\x00\x00" . pack('v', $mirrorOrient) . "\x00\x00"
+        . "\x00\x00\x00\x00";
+    $mPayload = "Exif\x00\x00" . $tiffM;
+    $mBytes = "\xFF\xD8\xFF\xE1" . pack('n', strlen($mPayload) + 2) . $mPayload . substr($landJpg, 2);
+    $mRel = './upload/2026/small_mirror_' . $mirrorOrient . '.jpg';
+    $mDerivRel = './_data/i/upload/2026/small_mirror_' . $mirrorOrient . '-stripped.jpg';
+    file_put_contents($root . substr($mRel, 1), $mBytes);
+    $mMedia = \PiwigoPrivacy\ResolvedMedia::forStrippedOriginal(
+        $mRel,
+        $mDerivRel,
+        ['id' => 620 + $mirrorOrient, 'path' => $mRel, 'width' => 200, 'height' => 100],
+        false
+    );
+    Assert::notNull($mMedia->parsedDerivative);
+    $mRes = DerivativeGenerator::ensureStrippedOriginal(
+        $mMedia->parsedDerivative,
+        ['id' => 620 + $mirrorOrient, 'path' => $mRel, 'width' => 200, 'height' => 100],
+        $root . '/',
+        $stripForceCfg,
+        static fn (string $p): \PiwigoPrivacy\GdImageAdapter => new \PiwigoPrivacy\GdImageAdapter($p)
+    );
+    Assert::true($mRes->generatedNow);
+    // Second call hits clean stripped cache
+    $mResCached = DerivativeGenerator::ensureStrippedOriginal(
+        $mMedia->parsedDerivative,
+        ['id' => 620 + $mirrorOrient, 'path' => $mRel, 'width' => 200, 'height' => 100],
+        $root . '/',
+        $stripForceCfg,
+        static fn (string $p): \PiwigoPrivacy\GdImageAdapter => new \PiwigoPrivacy\GdImageAdapter($p)
+    );
+    Assert::false($mResCached->generatedNow);
+}
+
+
 
 
 

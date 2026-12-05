@@ -164,12 +164,12 @@ Assert::true($rPhpBusterDeriv->cacheBuster);
 
 $wsPhpCfg = Config::fromPiwigoConf(['piwigo_privacy_allow_whitespaces' => true]);
 $rPhpWs = RequestParser::parse([
-    'REQUEST_URI' => '/plugins/piwigo_privacy/get.php?img_id=42&file=galleries%2Fvacances%2Fmy%2520photo.jpg',
+    'REQUEST_URI' => '/plugins/piwigo_privacy/get.php?img_id=42&file=galleries%2Fvacances%2Fmy%20photo.jpg',
 ], $wsPhpCfg);
 Assert::same('./galleries/vacances/my photo.jpg', $rPhpWs->normalizedPath);
 
 $rPhpIWs = RequestParser::parse([
-    'REQUEST_URI' => '/plugins/piwigo_privacy/get.php?img_id=42&file=i.php%3F%2Fupload%2F2026%2Fmy%2520photo-sm.jpg&ajaxload=true',
+    'REQUEST_URI' => '/plugins/piwigo_privacy/get.php?img_id=42&file=i.php%3F%2Fupload%2F2026%2Fmy%20photo-sm.jpg&ajaxload=true',
 ], $wsPhpCfg);
 Assert::same('./_data/i/upload/2026/my photo-sm.jpg', $rPhpIWs->normalizedPath);
 Assert::true($rPhpIWs->isDerivativeRequest);
@@ -275,6 +275,114 @@ Assert::exception(
     null,
     400
 );
+
+// 8. SEC-009: resolveBasePath() detects subfolder installs from admin.php, action.php, index.php, picture.php, i.php, ws.php
+Assert::same('/piwigo/', RequestParser::resolveBasePath(['SCRIPT_NAME' => '/piwigo/admin.php'], $nginxCfg));
+Assert::same('/piwigo/', RequestParser::resolveBasePath(['SCRIPT_NAME' => '/piwigo/action.php'], $nginxCfg));
+Assert::same('/piwigo/', RequestParser::resolveBasePath(['SCRIPT_NAME' => '/piwigo/ACTION.PHP'], $nginxCfg));
+Assert::same('/a/b/', RequestParser::resolveBasePath(['SCRIPT_NAME' => '/a/b/index.php'], $nginxCfg));
+Assert::same('/sub/', RequestParser::resolveBasePath(['SCRIPT_NAME' => '/sub/picture.php'], $nginxCfg));
+Assert::same('/sub/', RequestParser::resolveBasePath(['SCRIPT_NAME' => '/sub/i.php'], $nginxCfg));
+Assert::same('/sub/', RequestParser::resolveBasePath(['SCRIPT_NAME' => '/sub/ws.php'], $nginxCfg));
+Assert::same('/', RequestParser::resolveBasePath(['SCRIPT_NAME' => '/admin.php'], $nginxCfg));
+Assert::same('/piwigo/', RequestParser::resolveBasePath(['SCRIPT_NAME' => '/piwigo/plugins/piwigo_privacy/get.php'], $nginxCfg));
+Assert::same('/~alice/piwigo/', RequestParser::resolveBasePath(['SCRIPT_NAME' => '/other/admin.php'], $tildeCfg));
+
+// 9. SEC-012 & INFO-002: Strict 30-char top-level ?auth= only (rejects API keys, &amp;auth=, and inner file= auth=)
+$validAuth30 = str_repeat('AuthKey123', 3);
+$apiKey = 'pkid-20261116-abcdef12345678901234:secretsecretsecretsecretsecretsecret1234';
+
+Assert::same(
+    $validAuth30,
+    RequestParser::parse(['REQUEST_URI' => '/upload/2026/a.jpg?auth=' . $validAuth30], $nginxCfg)->authKey
+);
+Assert::null(
+    RequestParser::parse(['REQUEST_URI' => '/upload/2026/a.jpg?auth=' . $apiKey], $nginxCfg)->authKey
+);
+Assert::null(
+    RequestParser::parse(['REQUEST_URI' => '/i.php?/upload/2026/a-me.jpg&amp;auth=' . $validAuth30], $nginxCfg)->authKey
+);
+$rInnerAuth = RequestParser::parse([
+    'REQUEST_URI' => '/plugins/piwigo_privacy/get.php?img_id=42&file=upload%2F2026%2Fa.jpg%3Fauth%3D' . $validAuth30,
+], $phpCfg);
+Assert::same('./upload/2026/a.jpg', $rInnerAuth->normalizedPath);
+Assert::null($rInnerAuth->authKey);
+
+$rInnerIAuth = RequestParser::parse([
+    'REQUEST_URI' => '/plugins/piwigo_privacy/get.php?img_id=42&file=i.php%3F%2Fupload%2F2026%2Fa-me.jpg%26auth%3D' . $validAuth30,
+], $phpCfg);
+Assert::same('./_data/i/upload/2026/a-me.jpg', $rInnerIAuth->normalizedPath);
+Assert::null($rInnerIAuth->authKey);
+
+// 10. SEC-014: Reject hidden intermediate dot-directories while preserving dot-prefixed configured data/upload prefixes
+foreach ([
+    '/i.php?/themes/default/.drafts/secret-me.png',
+    '/_data/i/themes/default/.hidden/secret-me.png',
+    '/_data/i/plugins/other/.git/icon-me.png',
+    '/upload/2026/.hidden/photo.jpg',
+    '/galleries/.private/photo.jpg',
+] as $hiddenDirUri) {
+    Assert::exception(
+        static fn () => RequestParser::parse(['REQUEST_URI' => $hiddenDirUri], $nginxCfg),
+        HttpException::class,
+        null,
+        400
+    );
+}
+
+$dotDataAndUploadCfg = Config::fromPiwigoConf([
+    'piwigo_privacy_mode' => 'nginx',
+    'data_location' => './.pwg_data/',
+    'upload_dir' => './.my_uploads',
+]);
+Assert::same(
+    './.pwg_data/i/upload/2026/photo-me.jpg',
+    RequestParser::parse(['REQUEST_URI' => '/i.php?/upload/2026/photo-me.jpg'], $dotDataAndUploadCfg)->normalizedPath
+);
+Assert::same(
+    './.pwg_data/i/upload/2026/photo-me.jpg',
+    RequestParser::parse(['REQUEST_URI' => '/.pwg_data/i/upload/2026/photo-me.jpg'], $dotDataAndUploadCfg)->normalizedPath
+);
+Assert::same(
+    './.my_uploads/2026/photo.jpg',
+    RequestParser::parse(['REQUEST_URI' => '/.my_uploads/2026/photo.jpg'], $dotDataAndUploadCfg)->normalizedPath
+);
+Assert::exception(
+    static fn () => RequestParser::parse(['REQUEST_URI' => '/.my_uploads/.secret/photo.jpg'], $dotDataAndUploadCfg),
+    HttpException::class,
+    null,
+    400
+);
+
+// 11. SEC-036: Single-decoded file= preserves literal %20 and literal ? filenames while still parsing recognized inner flags
+$specialPhpCfg = Config::fromPiwigoConf([
+    'piwigo_privacy_mode' => 'php',
+    'piwigo_privacy_allow_special_chars' => true,
+]);
+Assert::same(
+    './upload/2026/100%20real.jpg',
+    RequestParser::parse([
+        'REQUEST_URI' => '/plugins/piwigo_privacy/get.php?img_id=42&file=upload%2F2026%2F100%2520real.jpg',
+    ], $specialPhpCfg)->normalizedPath
+);
+Assert::same(
+    './upload/2026/what?now.jpg',
+    RequestParser::parse([
+        'REQUEST_URI' => '/plugins/piwigo_privacy/get.php?img_id=42&file=upload%2F2026%2Fwhat%3Fnow.jpg',
+    ], $specialPhpCfg)->normalizedPath
+);
+$rLiteralQWithB = RequestParser::parse([
+    'REQUEST_URI' => '/plugins/piwigo_privacy/get.php?img_id=42&file=upload%2F2026%2Fwhat%3Fnow.jpg%3Fb%3D123',
+], $specialPhpCfg);
+Assert::same('./upload/2026/what?now.jpg', $rLiteralQWithB->normalizedPath);
+Assert::same('123', $rLiteralQWithB->cacheBusterValue);
+
+$rISlashWithB = RequestParser::parse([
+    'REQUEST_URI' => '/plugins/piwigo_privacy/get.php?img_id=42&file=i.php%2Fupload%2F2026%2Fphoto-me.jpg%3Fb%3D88',
+], $specialPhpCfg);
+Assert::same('./_data/i/upload/2026/photo-me.jpg', $rISlashWithB->normalizedPath);
+Assert::same('88', $rISlashWithB->cacheBusterValue);
+
 
 
 

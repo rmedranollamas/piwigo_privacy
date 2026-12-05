@@ -115,11 +115,10 @@ final class Config
             $instance->redirectHeader = null;
         }
 
-        $rawPrefix = self::sanitizeHeaderValue($conf['piwigo_privacy_internal_prefix'] ?? null, '/_pwg_priv/');
-        $instance->internalPrefix = self::normalizeSlashWrapped($rawPrefix ?? '/_pwg_priv/');
+        $instance->internalPrefix = self::sanitizePathPrefix($conf['piwigo_privacy_internal_prefix'] ?? null, '/_pwg_priv/')
+            ?? '/_pwg_priv/';
 
-        $extPrefix = self::sanitizeHeaderValue($conf['piwigo_privacy_external_upload_prefix'] ?? null, null);
-        $instance->externalUploadPrefix = $extPrefix !== null ? self::normalizeSlashWrapped($extPrefix) : null;
+        $instance->externalUploadPrefix = self::sanitizePathPrefix($conf['piwigo_privacy_external_upload_prefix'] ?? null, null);
 
         $defaultRewrite = ($instance->mode === self::MODE_PHP);
         $instance->rewriteUrls = array_key_exists('piwigo_privacy_rewrite_urls', $conf)
@@ -130,11 +129,13 @@ final class Config
         $instance->allowSpecialChars = self::toBool($conf['piwigo_privacy_allow_special_chars'] ?? false);
         $instance->debug = self::toBool($conf['piwigo_privacy_debug'] ?? false);
         $instance->defaultRedirect = self::toBool($conf['piwigo_privacy_default_redirect'] ?? false);
-        $instance->defaultImage = self::sanitizeHeaderValue($conf['piwigo_privacy_default_image'] ?? null, null);
+        $rawDefaultImage = self::sanitizeHeaderValue($conf['piwigo_privacy_default_image'] ?? null, null);
+        $instance->defaultImage = ($rawDefaultImage !== null && !str_contains($rawDefaultImage, '\\'))
+            ? $rawDefaultImage
+            : null;
         $instance->stripMetadata = self::toBool($conf['piwigo_privacy_strip_metadata'] ?? false);
         $instance->cacheControl = self::sanitizePrivateCacheControl($conf['piwigo_privacy_cache_control'] ?? null);
-        $instance->corp = self::sanitizeHeaderValue($conf['piwigo_privacy_corp'] ?? null, self::DEFAULT_CORP)
-            ?? self::DEFAULT_CORP;
+        $instance->corp = self::sanitizeCorp($conf['piwigo_privacy_corp'] ?? null);
         $instance->logDenials = self::toBool($conf['piwigo_privacy_log_denials'] ?? false);
 
         $dataLoc = $conf['data_location'] ?? '_data/';
@@ -156,8 +157,7 @@ final class Config
             ? $syncRegex
             : self::DEFAULT_SYNC_REGEX;
 
-        $basePath = self::sanitizeHeaderValue($conf['piwigo_privacy_base_path'] ?? null, null);
-        $instance->basePath = $basePath !== null ? self::normalizeSlashWrapped($basePath) : null;
+        $instance->basePath = self::sanitizePathPrefix($conf['piwigo_privacy_base_path'] ?? null, null);
 
         $threshold = $conf['derivatives_strip_metadata_threshold'] ?? 256000;
         $instance->stripMetadataThreshold = is_numeric($threshold) ? max(0, (int) $threshold) : 256000;
@@ -332,6 +332,31 @@ final class Config
         return $value;
     }
 
+    private static function sanitizeCorp(mixed $raw): string
+    {
+        $clean = self::sanitizeHeaderValue($raw, null);
+        if ($clean === null) {
+            return self::DEFAULT_CORP;
+        }
+        $normalized = strtolower(trim($clean));
+        if (in_array($normalized, ['same-origin', 'same-site', 'cross-origin'], true)) {
+            return $normalized;
+        }
+        return self::DEFAULT_CORP;
+    }
+
+    private static function sanitizePathPrefix(mixed $value, ?string $default): ?string
+    {
+        $clean = self::sanitizeHeaderValue($value, null);
+        if ($clean === null
+            || preg_match('/[?#\\\\\s]/', $clean) === 1
+            || str_contains($clean, '..')
+        ) {
+            return $default;
+        }
+        return self::normalizeSlashWrapped($clean);
+    }
+
     private static function sanitizePrivateCacheControl(mixed $raw): string
     {
         $clean = self::sanitizeHeaderValue($raw, null);
@@ -339,15 +364,89 @@ final class Config
             return self::DEFAULT_CACHE_CONTROL;
         }
 
-        $stripped = preg_replace('/(?:^|,)\s*(?:public|s-maxage\s*=\s*\d+)\s*(?=,|$)/i', '', $clean);
-        $normalized = trim(preg_replace('/\s*,\s*,+/', ', ', (string) $stripped) ?? '', " \t,");
-        if ($normalized === '') {
+        $tokens = self::splitCacheControlDirectives($clean);
+        if ($tokens === null) {
             return self::DEFAULT_CACHE_CONTROL;
         }
-        if (preg_match('/\b(?:private|no-store)\b/i', $normalized) !== 1) {
+
+        $kept = [];
+        $hasUnqualifiedPrivateOrNoStore = false;
+
+        foreach ($tokens as $token) {
+            $eqPos = strpos($token, '=');
+            $name = strtolower(trim($eqPos === false ? $token : substr($token, 0, $eqPos)));
+            if ($name === '' || $name === 'public' || $name === 's-maxage') {
+                continue;
+            }
+            if ($eqPos === false && ($name === 'private' || $name === 'no-store')) {
+                $hasUnqualifiedPrivateOrNoStore = true;
+            }
+            $kept[] = $token;
+        }
+
+        if ($kept === []) {
+            return self::DEFAULT_CACHE_CONTROL;
+        }
+
+        $normalized = implode(', ', $kept);
+        if (!$hasUnqualifiedPrivateOrNoStore) {
             return 'private, ' . $normalized;
         }
         return $normalized;
+    }
+
+    /**
+     * Splits HTTP Cache-Control header on commas outside double-quoted strings.
+     * Returns null if an unclosed quote is detected.
+     *
+     * @return string[]|null
+     */
+    private static function splitCacheControlDirectives(string $raw): ?array
+    {
+        $tokens = [];
+        $buf = '';
+        $inQuotes = false;
+        $escaped = false;
+        $len = strlen($raw);
+
+        for ($i = 0; $i < $len; $i++) {
+            $ch = $raw[$i];
+            if ($escaped) {
+                $buf .= $ch;
+                $escaped = false;
+                continue;
+            }
+            if ($ch === '\\' && $inQuotes) {
+                $buf .= $ch;
+                $escaped = true;
+                continue;
+            }
+            if ($ch === '"') {
+                $inQuotes = !$inQuotes;
+                $buf .= $ch;
+                continue;
+            }
+            if ($ch === ',' && !$inQuotes) {
+                $trimmed = trim($buf);
+                if ($trimmed !== '') {
+                    $tokens[] = $trimmed;
+                }
+                $buf = '';
+                continue;
+            }
+            $buf .= $ch;
+        }
+
+        if ($inQuotes) {
+            return null;
+        }
+
+        $trimmed = trim($buf);
+        if ($trimmed !== '') {
+            $tokens[] = $trimmed;
+        }
+
+        return $tokens;
     }
 
     private static function normalizeSlashWrapped(string $raw): string

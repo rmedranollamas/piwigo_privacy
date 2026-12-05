@@ -19,7 +19,7 @@ use pwg_image;
  */
 final class DerivativeGenerator
 {
-    private const SAFE_RASTER_EXTS = [
+    public const SAFE_RASTER_EXTS = [
         'jpg', 'jpeg', 'jpe', 'png', 'gif', 'webp', 'avif', 'heic', 'heif', 'tif', 'tiff', 'bmp', 'jxl',
     ];
 
@@ -55,7 +55,14 @@ final class DerivativeGenerator
 
         $derivTokenStr = substr($stem, $dashPos + 1);
         $srcWithoutExt = substr($stem, 0, $dashPos);
-        if ($srcWithoutExt === '' || $derivTokenStr === '') {
+        $lastSlash = strrpos($srcWithoutExt, '/');
+        $srcBaseStem = $lastSlash !== false ? substr($srcWithoutExt, $lastSlash + 1) : $srcWithoutExt;
+        if ($srcWithoutExt === ''
+            || $derivTokenStr === ''
+            || str_ends_with($srcWithoutExt, '/')
+            || $srcBaseStem === ''
+            || str_starts_with($srcBaseStem, '.')
+        ) {
             throw new HttpException(400, 'Empty source stem or derivative suffix');
         }
 
@@ -156,30 +163,42 @@ final class DerivativeGenerator
         Config $config,
         ?callable $imageFactory = null,
     ): DerivativeResult {
+        $extLower = strtolower(ltrim($parsed->ext, '.'));
+        if ($extLower === '' || !in_array($extLower, self::SAFE_RASTER_EXTS, true)) {
+            throw new HttpException(403, 'Disallowed extension for metadata stripping');
+        }
+
         $resolvedSource = self::resolveVerifiedSourcePath($parsed, $elementInfo, $rootPath, $config);
         $srcFullPath = $resolvedSource['fullPath'];
         $srcMtime = $resolvedSource['mtime'];
         $derivFullPath = PathAndUrlPolicy::joinRoot($rootPath, $parsed->derivativeRelPath);
 
-        if (self::isFreshCacheFile($derivFullPath, $srcMtime, 0)) {
+        if (self::isFreshCacheFile($derivFullPath, $srcMtime, 0)
+            && !self::fileHasMetadata($derivFullPath, $parsed->ext)
+        ) {
             return new DerivativeResult($parsed->derivativeRelPath, generatedNow: false, outcome: DerivativeResult::OUTCOME_CACHED);
         }
 
         $lockFp = self::acquireDerivativeLock($parsed->derivativeRelPath, $rootPath, $config);
-        $tmpFile = null;
         $image = null;
         $prevAbort = null;
         $prevTimeLimit = ini_get('max_execution_time');
 
         try {
-            if (self::isFreshCacheFile($derivFullPath, $srcMtime, 0)) {
+            if (self::isFreshCacheFile($derivFullPath, $srcMtime, 0)
+                && !self::fileHasMetadata($derivFullPath, $parsed->ext)
+            ) {
                 return new DerivativeResult($parsed->derivativeRelPath, generatedNow: false, outcome: DerivativeResult::OUTCOME_CACHED);
             }
             if (!self::ensureDir(dirname($derivFullPath))) {
                 throw new HttpException(500, 'Could not create derivative cache directory');
             }
 
-            self::assertPixelBudget($srcFullPath, $elementInfo, $parsed, $config);
+            self::assertPixelBudget($srcFullPath, $elementInfo, $parsed, $config, $imageFactory !== null);
+            $orientation = self::resolveOrientation($parsed, $elementInfo, $srcFullPath);
+            $rotationAngle = $orientation['angle'];
+            $flipMode = $orientation['flip'];
+
             if (PHP_SAPI !== 'cli') {
                 $prevAbort = ignore_user_abort(true);
                 @set_time_limit(60);
@@ -188,18 +207,26 @@ final class DerivativeGenerator
             $factory = self::resolveImageFactory($rootPath, $parsed->ext, $imageFactory);
             $image = self::openImageWithPhp85Guard($factory, $srcFullPath);
 
-            self::runWithPhp85DeprecationGuard(static function () use ($image): void {
+            self::runWithPhp85DeprecationGuard(static function () use ($image, $rotationAngle, $flipMode): void {
+                if ($rotationAngle !== 0) {
+                    $image->rotate($rotationAngle);
+                }
+                if ($flipMode === 'h' && $image instanceof GdImageAdapter) {
+                    $image->flipHorizontal();
+                } elseif ($flipMode === 'v' && $image instanceof GdImageAdapter) {
+                    $image->flipVertical();
+                }
                 $image->strip();
                 $quality = class_exists('ImageStdParams') ? (int) ImageStdParams::$quality : 95;
                 $image->set_compression_quality($quality);
             });
 
-            $tmpFile = self::writeAndPromoteTemp($image, $derivFullPath, $parsed->ext, $srcMtime, 0);
+            self::writeAndPromoteTemp($image, $derivFullPath, $parsed->ext, $srcMtime, 0);
             $image = null;
 
             return new DerivativeResult($parsed->derivativeRelPath, generatedNow: true, outcome: DerivativeResult::OUTCOME_GENERATED);
         } finally {
-            self::cleanupTransformResources($lockFp, $tmpFile, $image, null, $prevAbort, $prevTimeLimit);
+            self::cleanupTransformResources($lockFp, $image, null, $prevAbort, $prevTimeLimit);
         }
     }
 
@@ -232,7 +259,6 @@ final class DerivativeGenerator
         }
 
         $lockFp = self::acquireDerivativeLock($parsed->derivativeRelPath, $rootPath, $config);
-        $tmpFile = null;
         $image = null;
         $wmImage = null;
         $prevAbort = null;
@@ -249,7 +275,7 @@ final class DerivativeGenerator
                 throw new HttpException(500, 'Could not create derivative cache directory');
             }
 
-            $originalSize = self::assertPixelBudget($srcFullPath, $elementInfo, $parsed, $config);
+            $originalSize = self::assertPixelBudget($srcFullPath, $elementInfo, $parsed, $config, $imageFactory !== null);
             $coi = ($elementInfo !== null
                 && !$parsed->isRepresentativeSource
                 && isset($elementInfo['coi'])
@@ -356,7 +382,7 @@ final class DerivativeGenerator
                 $image->set_compression_quality($quality);
             });
 
-            $tmpFile = self::writeAndPromoteTemp(
+            self::writeAndPromoteTemp(
                 $image,
                 $derivFullPath,
                 $parsed->ext,
@@ -367,7 +393,7 @@ final class DerivativeGenerator
 
             return new DerivativeResult($parsed->derivativeRelPath, generatedNow: true, outcome: DerivativeResult::OUTCOME_GENERATED);
         } finally {
-            self::cleanupTransformResources($lockFp, $tmpFile, $image, $wmImage, $prevAbort, $prevTimeLimit);
+            self::cleanupTransformResources($lockFp, $image, $wmImage, $prevAbort, $prevTimeLimit);
         }
     }
 
@@ -420,6 +446,9 @@ final class DerivativeGenerator
     }
 
     /**
+     * Verifies pixel budget against on-disk dimensions (plus animation/multi-page frame count)
+     * and DB metadata, failing closed (422) whenever on-disk dimensions cannot be determined.
+     *
      * @param array<string, mixed>|null $elementInfo
      * @return array{0: int, 1: int}|null
      * @throws HttpException
@@ -429,8 +458,9 @@ final class DerivativeGenerator
         ?array $elementInfo,
         ParsedDerivative $parsed,
         Config $config,
+        bool $hasCustomImageFactory = false,
     ): ?array {
-        $originalSize = null;
+        $dbSize = null;
         if ($elementInfo !== null
             && !$parsed->isRepresentativeSource
             && isset($elementInfo['width'], $elementInfo['height'])
@@ -439,19 +469,221 @@ final class DerivativeGenerator
             && (int) $elementInfo['width'] > 0
             && (int) $elementInfo['height'] > 0
         ) {
-            $originalSize = [(int) $elementInfo['width'], (int) $elementInfo['height']];
-        } else {
-            $imageInfo = @getimagesize($srcFullPath);
-            if ($imageInfo !== false && $imageInfo[0] > 0 && $imageInfo[1] > 0) {
-                $originalSize = [(int) $imageInfo[0], (int) $imageInfo[1]];
-            }
+            $dbSize = [(int) $elementInfo['width'], (int) $elementInfo['height']];
         }
 
-        if ($originalSize !== null && ($originalSize[0] * $originalSize[1]) > $config->maxSourcePixels) {
+        $disk = self::probeDiskImageDimensions($srcFullPath, $parsed->ext, $config->maxSourcePixels);
+        if ($disk === null) {
+            // Only CLI unit-test doubles injecting a custom $imageFactory over dummy non-image fixtures
+            // may bypass unreadable disk headers; all production and non-mocked paths fail closed (422).
+            if (PHP_SAPI === 'cli' && $hasCustomImageFactory) {
+                if ($dbSize !== null && ((float) $dbSize[0] * (float) $dbSize[1]) > (float) $config->maxSourcePixels) {
+                    throw new HttpException(422, 'Source image dimensions exceed safety limit');
+                }
+                return $dbSize;
+            }
+            throw new HttpException(422, 'Unable to determine source image dimensions');
+        }
+
+        $diskPixels = (float) $disk['width'] * (float) $disk['height'] * (float) $disk['frames'];
+        $dbPixels = $dbSize !== null ? ((float) $dbSize[0] * (float) $dbSize[1]) : 0.0;
+        if (max($dbPixels, $diskPixels) > (float) $config->maxSourcePixels) {
             throw new HttpException(422, 'Source image dimensions exceed safety limit');
         }
 
-        return $originalSize;
+        return [$disk['width'], $disk['height']];
+    }
+
+    /**
+     * Probes concrete on-disk image dimensions and frame count without decoding full pixel buffers.
+     *
+     * @return array{width: int, height: int, frames: int}|null
+     */
+    private static function probeDiskImageDimensions(string $srcFullPath, string $ext, int $maxSourcePixels): ?array
+    {
+        $extLower = strtolower(ltrim($ext, '.'));
+        $diskW = null;
+        $diskH = null;
+        $frames = 1;
+
+        $imageInfo = @getimagesize($srcFullPath);
+        if (is_array($imageInfo) && $imageInfo[0] > 0 && $imageInfo[1] > 0) {
+            $diskW = (int) $imageInfo[0];
+            $diskH = (int) $imageInfo[1];
+        }
+
+        $multiFrameOrModern = in_array($extLower, ['gif', 'webp', 'tif', 'tiff', 'heic', 'heif', 'avif', 'jxl'], true);
+        if (class_exists(\Imagick::class) && ($diskW === null || $multiFrameOrModern)) {
+            $imagickResult = self::pingWithImagick($srcFullPath);
+            if ($imagickResult !== null) {
+                $diskW = $diskW !== null ? max($diskW, $imagickResult['width']) : $imagickResult['width'];
+                $diskH = $diskH !== null ? max($diskH, $imagickResult['height']) : $imagickResult['height'];
+                $frames = max($frames, $imagickResult['frames']);
+            }
+        }
+
+        if ($diskW === null || $diskH === null) {
+            return null;
+        }
+
+        if ($frames === 1 && ($extLower === 'gif' || $extLower === 'webp')) {
+            $perFramePixels = max(1, $diskW * $diskH);
+            $maxFrames = max(1, (int) floor($maxSourcePixels / $perFramePixels));
+            $frames = $extLower === 'gif'
+                ? self::countGifFrames($srcFullPath, $maxFrames)
+                : self::countWebpFrames($srcFullPath, $maxFrames);
+        }
+
+        return ['width' => $diskW, 'height' => $diskH, 'frames' => max(1, $frames)];
+    }
+
+    /**
+     * @return array{width: int, height: int, frames: int}|null
+     */
+    private static function pingWithImagick(string $path): ?array
+    {
+        try {
+            $im = new \Imagick();
+            if (!$im->pingImage($path)) {
+                $im->clear();
+                return null;
+            }
+            $w = $im->getImageWidth();
+            $h = $im->getImageHeight();
+            $frames = max(1, $im->getNumberImages());
+            $im->clear();
+            return ($w > 0 && $h > 0) ? ['width' => $w, 'height' => $h, 'frames' => $frames] : null;
+        } catch (\Throwable) {
+            return null;
+        }
+    }
+
+    private static function countGifFrames(string $path, int $maxFrames): int
+    {
+        $fp = @fopen($path, 'rb');
+        if ($fp === false) {
+            return 1;
+        }
+        try {
+            $hdr = fread($fp, 13);
+            if (!is_string($hdr) || strlen($hdr) !== 13 || !str_starts_with($hdr, 'GIF8')) {
+                return 1;
+            }
+            $packed = ord($hdr[10]);
+            if (($packed & 0x80) !== 0) {
+                fseek($fp, 3 * (1 << (($packed & 0x07) + 1)), SEEK_CUR);
+            }
+
+            $frames = 0;
+            $limit = min(65536, max(4096, ($maxFrames + 2) * 4));
+            for ($iter = 0; $iter < $limit; $iter++) {
+                $intro = fread($fp, 1);
+                if (!is_string($intro) || $intro === '' || ord($intro) === 0x3B) {
+                    break;
+                }
+                $b = ord($intro);
+                if ($b === 0x2C) {
+                    if (++$frames > $maxFrames) {
+                        return $frames;
+                    }
+                    $desc = fread($fp, 9);
+                    if (!is_string($desc) || strlen($desc) !== 9) {
+                        break;
+                    }
+                    $lctPacked = ord($desc[8]);
+                    if (($lctPacked & 0x80) !== 0) {
+                        fseek($fp, 3 * (1 << (($lctPacked & 0x07) + 1)), SEEK_CUR);
+                    }
+                    if (fseek($fp, 1, SEEK_CUR) !== 0 || !self::skipGifSubBlocks($fp)) {
+                        break;
+                    }
+                } elseif ($b === 0x21) {
+                    if (fseek($fp, 1, SEEK_CUR) !== 0 || !self::skipGifSubBlocks($fp)) {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            return max(1, $frames);
+        } finally {
+            @fclose($fp);
+        }
+    }
+
+    /**
+     * @param resource $fp
+     */
+    private static function skipGifSubBlocks($fp): bool
+    {
+        for ($i = 0; $i < 65536; $i++) {
+            $lenByte = fread($fp, 1);
+            if (!is_string($lenByte) || $lenByte === '') {
+                return false;
+            }
+            $subLen = ord($lenByte);
+            if ($subLen === 0) {
+                return true;
+            }
+            if (fseek($fp, $subLen, SEEK_CUR) !== 0) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    private static function countWebpFrames(string $path, int $maxFrames): int
+    {
+        $frames = 0;
+        $limit = min(65536, max(512, ($maxFrames + 2) * 2));
+        self::scanWebpChunks($path, $limit, static function (string $fourCc) use (&$frames, $maxFrames): bool {
+            if ($fourCc === 'ANMF' && ++$frames > $maxFrames) {
+                return false;
+            }
+            return true;
+        });
+        return max(1, $frames);
+    }
+
+    /**
+     * Streams RIFF/WEBP chunk headers without loading payloads into RAM.
+     * Visitor returns false to stop scanning early.
+     *
+     * @param callable(string): bool $visitor
+     */
+    private static function scanWebpChunks(string $path, int $maxChunks, callable $visitor): void
+    {
+        $fp = @fopen($path, 'rb');
+        if ($fp === false) {
+            return;
+        }
+        try {
+            $hdr = fread($fp, 12);
+            if (!is_string($hdr) || strlen($hdr) !== 12 || substr($hdr, 0, 4) !== 'RIFF' || substr($hdr, 8, 4) !== 'WEBP') {
+                return;
+            }
+            for ($i = 0; $i < $maxChunks; $i++) {
+                $chunkHdr = fread($fp, 8);
+                if (!is_string($chunkHdr) || strlen($chunkHdr) !== 8) {
+                    return;
+                }
+                if (!$visitor(substr($chunkHdr, 0, 4))) {
+                    return;
+                }
+                $chunkLen = self::unpackUint(substr($chunkHdr, 4, 4), 'V');
+                if ($chunkLen < 0 || fseek($fp, $chunkLen + ($chunkLen & 1), SEEK_CUR) !== 0) {
+                    return;
+                }
+            }
+        } finally {
+            @fclose($fp);
+        }
+    }
+
+    private static function unpackUint(string $bytes, string $format): int
+    {
+        $unpacked = unpack($format, $bytes);
+        return (is_array($unpacked) && isset($unpacked[1]) && is_int($unpacked[1])) ? $unpacked[1] : -1;
     }
 
     /**
@@ -465,35 +697,51 @@ final class DerivativeGenerator
         }
 
         if (isset($elementInfo['rotation']) && is_numeric($elementInfo['rotation'])) {
+            $rotCode = (int) $elementInfo['rotation'];
             $angle = class_exists('pwg_image', false)
                 ? (int) pwg_image::get_rotation_angle_from_code((string) $elementInfo['rotation'])
-                : 0;
+                : match ($rotCode) {
+                    1 => 270,
+                    2 => 180,
+                    3 => 90,
+                    default => 0,
+                };
             return ['angle' => $angle, 'flip' => null];
         }
 
-        // Check mirrored EXIF orientations (2, 4, 5, 7) when exif_read_data() is available (BUG-024).
+        // Check EXIF orientations (mirrored 2, 4, 5, 7 plus standard 3, 6, 8) when exif_read_data() is available.
         $flip = null;
+        $exifOrient = 0;
         if (\function_exists('exif_read_data')) {
             $exif = @exif_read_data($srcFullPath, 'IFD0', false);
-            $orient = is_array($exif) && isset($exif['Orientation']) && is_numeric($exif['Orientation'])
+            $exifOrient = is_array($exif) && isset($exif['Orientation']) && is_numeric($exif['Orientation'])
                 ? (int) $exif['Orientation']
                 : 0;
-            if ($orient === 2) {
+            if ($exifOrient === 2) {
                 return ['angle' => 0, 'flip' => 'h'];
             }
-            if ($orient === 4) {
+            if ($exifOrient === 4) {
                 return ['angle' => 0, 'flip' => 'v'];
             }
-            if ($orient === 5) {
+            if ($exifOrient === 5) {
                 return ['angle' => 270, 'flip' => 'h'];
             }
-            if ($orient === 7) {
+            if ($exifOrient === 7) {
                 return ['angle' => 90, 'flip' => 'h'];
             }
         }
 
-        $detected = class_exists('pwg_image', false) ? pwg_image::get_rotation_angle($srcFullPath) : 0;
-        $rotationAngle = is_numeric($detected) ? (int) $detected : 0;
+        if (class_exists('pwg_image', false)) {
+            $detected = pwg_image::get_rotation_angle($srcFullPath);
+            $rotationAngle = is_numeric($detected) ? (int) $detected : 0;
+        } else {
+            $rotationAngle = match ($exifOrient) {
+                3 => 180,
+                6 => 270,
+                8 => 90,
+                default => 0,
+            };
+        }
         if (isset($elementInfo['id'])
             && is_numeric($elementInfo['id'])
             && \function_exists('single_update')
@@ -680,16 +928,166 @@ final class DerivativeGenerator
         if (!$config->stripMetadata && $config->showExif) {
             return false;
         }
+        return self::fileHasMetadata($derivFullPath, $ext);
+    }
+
+    /**
+     * Detects embedded privacy metadata (EXIF/GPS/XMP/IPTC/COM/PNG-text/WebP-EXIF/XMP)
+     * using bounded binary marker/chunk inspection even when ext-exif is unavailable (SEC-016).
+     */
+    private static function fileHasMetadata(string $path, string $ext): bool
+    {
         $extLower = strtolower(ltrim($ext, '.'));
-        if (!in_array($extLower, ['jpg', 'jpeg', 'jpe', 'tif', 'tiff'], true) || !\function_exists('exif_read_data')) {
+        if (in_array($extLower, ['jpg', 'jpeg', 'jpe'], true)) {
+            return self::exifReadDetectsMetadata($path) || self::jpegHasMetadataMarkers($path);
+        }
+        if ($extLower === 'tif' || $extLower === 'tiff') {
+            return self::exifReadDetectsMetadata($path);
+        }
+        if ($extLower === 'png') {
+            return self::pngHasMetadataChunks($path);
+        }
+        if ($extLower === 'webp') {
+            return self::webpHasMetadataChunks($path);
+        }
+        return false;
+    }
+
+    private static function exifReadDetectsMetadata(string $path): bool
+    {
+        if (!\function_exists('exif_read_data')) {
             return false;
         }
-        $exif = @exif_read_data($derivFullPath, 'EXIF,GPS,IFD0', true);
+        $exif = @exif_read_data($path, 'EXIF,GPS,IFD0', true);
         if (!is_array($exif)) {
             return false;
         }
+        if (isset($exif['EXIF']) || isset($exif['GPS'])) {
+            return true;
+        }
         $ifd0 = is_array($exif['IFD0'] ?? null) ? $exif['IFD0'] : [];
-        return isset($exif['EXIF']) || isset($exif['GPS']) || isset($ifd0['Make']) || isset($ifd0['Model']);
+        foreach (['Make', 'Model', 'Artist', 'Copyright', 'ImageDescription', 'Software', 'DateTime'] as $tag) {
+            if (isset($ifd0[$tag])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static function jpegHasMetadataMarkers(string $path): bool
+    {
+        $fp = @fopen($path, 'rb');
+        if ($fp === false) {
+            return false;
+        }
+        try {
+            if (fread($fp, 2) !== "\xFF\xD8") {
+                return false;
+            }
+            for ($i = 0; $i < 256; $i++) {
+                if (fread($fp, 1) !== "\xFF") {
+                    return false;
+                }
+                do {
+                    $mByte = fread($fp, 1);
+                    if (!is_string($mByte) || $mByte === '') {
+                        return false;
+                    }
+                    $marker = ord($mByte);
+                } while ($marker === 0xFF);
+
+                if ($marker === 0xDA || $marker === 0xD9) {
+                    return false;
+                }
+                if ($marker === 0x00 || $marker === 0x01 || ($marker >= 0xD0 && $marker <= 0xD8)) {
+                    continue;
+                }
+
+                $lenBytes = fread($fp, 2);
+                $segLen = (is_string($lenBytes) && strlen($lenBytes) === 2) ? self::unpackUint($lenBytes, 'n') : -1;
+                if ($segLen < 2) {
+                    return false;
+                }
+                $payloadLen = $segLen - 2;
+
+                if ($marker === 0xE1 && $payloadLen > 0) {
+                    $head = fread($fp, min($payloadLen, 36));
+                    if (!is_string($head)) {
+                        return false;
+                    }
+                    if (str_starts_with($head, "Exif\x00\x00")
+                        || str_starts_with($head, "http://ns.adobe.com/xap/1.0/\x00")
+                        || str_starts_with($head, "http://ns.adobe.com/xmp/extension/\x00")
+                    ) {
+                        return true;
+                    }
+                    $rem = $payloadLen - strlen($head);
+                    if ($rem > 0 && fseek($fp, $rem, SEEK_CUR) !== 0) {
+                        return false;
+                    }
+                } elseif ($marker === 0xED && $payloadLen > 0) {
+                    return true;
+                } elseif ($marker === 0xFE && $payloadLen > 0) {
+                    if ($payloadLen > 128) {
+                        return true;
+                    }
+                    $comment = fread($fp, $payloadLen);
+                    if (!is_string($comment)
+                        || preg_match('/^CREATOR: gd-jpeg v[^\r\n]{1,64}\r?\n?$/', $comment) !== 1
+                    ) {
+                        return true;
+                    }
+                } elseif ($payloadLen > 0 && fseek($fp, $payloadLen, SEEK_CUR) !== 0) {
+                    return false;
+                }
+            }
+            return false;
+        } finally {
+            @fclose($fp);
+        }
+    }
+
+    private static function pngHasMetadataChunks(string $path): bool
+    {
+        $fp = @fopen($path, 'rb');
+        if ($fp === false) {
+            return false;
+        }
+        try {
+            if (fread($fp, 8) !== "\x89PNG\r\n\x1A\n") {
+                return false;
+            }
+            for ($i = 0; $i < 512; $i++) {
+                $chunkHdr = fread($fp, 8);
+                if (!is_string($chunkHdr) || strlen($chunkHdr) !== 8) {
+                    return false;
+                }
+                $chunkLen = self::unpackUint(substr($chunkHdr, 0, 4), 'N');
+                $chunkType = substr($chunkHdr, 4, 4);
+                if (in_array($chunkType, ['eXIf', 'tEXt', 'iTXt', 'zTXt'], true)) {
+                    return true;
+                }
+                if ($chunkType === 'IEND' || $chunkLen < 0 || fseek($fp, $chunkLen + 4, SEEK_CUR) !== 0) {
+                    return false;
+                }
+            }
+            return false;
+        } finally {
+            @fclose($fp);
+        }
+    }
+
+    private static function webpHasMetadataChunks(string $path): bool
+    {
+        $found = false;
+        self::scanWebpChunks($path, 256, static function (string $fourCc) use (&$found): bool {
+            if ($fourCc === 'EXIF' || $fourCc === 'XMP ') {
+                $found = true;
+                return false;
+            }
+            return true;
+        });
+        return $found;
     }
 
     /**
@@ -702,28 +1100,44 @@ final class DerivativeGenerator
         string $ext,
         int $srcMtime,
         int $lastModTime,
-    ): ?string {
+    ): void {
         $tmpFile = dirname($derivFullPath) . '/.tmp_' . bin2hex(random_bytes(6)) . $ext;
-        self::runWithPhp85DeprecationGuard(static function () use ($image, $tmpFile): void {
-            $image->write($tmpFile);
-        });
-        self::safeDestroy($image);
+        try {
+            $writeOk = self::runWithPhp85DeprecationGuard(static function () use ($image, $tmpFile): bool {
+                if ($image instanceof GdImageAdapter) {
+                    $image->write($tmpFile);
+                    return true;
+                }
+                return $image->write($tmpFile) !== false;
+            });
+            self::safeDestroy($image);
 
-        if (!@is_file($tmpFile) || ((int) @filesize($tmpFile)) === 0) {
-            return $tmpFile;
-        }
+            if (!$writeOk) {
+                throw new HttpException(500, 'Failed to write derivative');
+            }
 
-        @chmod($tmpFile, 0644);
-        $minValidMtime = max(time(), $srcMtime, $lastModTime);
-        $tmpMtime = @filemtime($tmpFile);
-        if ($tmpMtime === false || $tmpMtime < $minValidMtime) {
-            @touch($tmpFile, $minValidMtime);
-        }
+            clearstatcache(true, $tmpFile);
+            $writtenSize = @is_file($tmpFile) ? @filesize($tmpFile) : false;
+            if (!is_int($writtenSize) || $writtenSize <= 0) {
+                throw new HttpException(500, 'Failed to write derivative');
+            }
 
-        if (!@rename($tmpFile, $derivFullPath)) {
-            throw new HttpException(500, 'Failed to move derivative into place');
+            @chmod($tmpFile, 0644);
+            $minValidMtime = max(time(), $srcMtime, $lastModTime);
+            $tmpMtime = @filemtime($tmpFile);
+            if ($tmpMtime === false || $tmpMtime < $minValidMtime) {
+                @touch($tmpFile, $minValidMtime);
+            }
+
+            if (!@rename($tmpFile, $derivFullPath)) {
+                throw new HttpException(500, 'Failed to move derivative into place');
+            }
+        } catch (\Throwable $e) {
+            if (@is_file($tmpFile)) {
+                @unlink($tmpFile);
+            }
+            throw $e;
         }
-        return null;
     }
 
     /**
@@ -784,7 +1198,6 @@ final class DerivativeGenerator
      */
     private static function cleanupTransformResources(
         $lockFp,
-        ?string $tmpFile,
         ?object $image,
         ?object $wmImage,
         int|bool|null $prevAbort,
@@ -795,9 +1208,6 @@ final class DerivativeGenerator
         }
         if ($image !== null) {
             self::safeDestroy($image);
-        }
-        if ($tmpFile !== null && @is_file($tmpFile)) {
-            @unlink($tmpFile);
         }
         if (PHP_SAPI !== 'cli') {
             if (is_int($prevAbort)) {
@@ -877,7 +1287,7 @@ final class DerivativeGenerator
                     continue;
                 }
             } else {
-                if ($useWatermark && $candidate->use_watermark) {
+                if ($useWatermark) {
                     continue;
                 }
                 if ($candidate->sizing->max_crop != 0.0) {

@@ -113,3 +113,53 @@ Assert::same(['', 'upload/a.jpg'], PathAndUrlPolicy::splitGalleryUrl('upload/a.j
 Assert::same(['./', 'upload/a.jpg'], PathAndUrlPolicy::splitGalleryUrl('upload/a.jpg', './'));
 Assert::same(['https://gallery.tld/', 'upload/a.jpg'], PathAndUrlPolicy::splitGalleryUrl('upload/a.jpg', 'https://gallery.tld/'));
 
+// 6. SEC-013: Backslash, userinfo, control chars, leading/trailing whitespace, and implicit-vs-explicit port mismatches
+foreach ([
+    'https://evil.com\\@gallery.tld/upload/a.jpg',
+    '//evil.com\\@gallery.tld/upload/a.jpg',
+    'https://user:pass@gallery.tld/upload/a.jpg',
+    'https://@gallery.tld/upload/a.jpg',
+    '//user@gallery.tld/upload/a.jpg',
+    '/\\evil.com/upload/a.jpg',
+    ' https://gallery.tld/upload/a.jpg',
+    'https://gallery.tld/upload/a.jpg ',
+    "\thttps://evil.com/upload/a.jpg",
+    "upload/a.jpg\r\n",
+    ' upload/a.jpg',
+    'https://gallery.tld:8443/upload/a.jpg',
+    'http://gallery.tld:8080/upload/a.jpg',
+    '//gallery.tld:8443/upload/a.jpg',
+] as $externalOrUnsafeUrl) {
+    Assert::same(
+        [null, $externalOrUnsafeUrl],
+        PathAndUrlPolicy::splitGalleryUrl($externalOrUnsafeUrl, './', 'https://gallery.tld/')
+    );
+}
+Assert::same(
+    [null, 'https://gallery.tld/upload/a.jpg'],
+    PathAndUrlPolicy::splitGalleryUrl('https://gallery.tld/upload/a.jpg', './', 'https://gallery.tld:8443/')
+);
+Assert::same(
+    [null, '//gallery.tld/upload/a.jpg'],
+    PathAndUrlPolicy::splitGalleryUrl('//gallery.tld/upload/a.jpg', './', 'https://gallery.tld:8443/')
+);
+
+// Legitimate default-port equivalence & '@' in path (not authority) remain local
+Assert::same(
+    ['https://gallery.tld:443/', 'upload/a.jpg'],
+    PathAndUrlPolicy::splitGalleryUrl('https://gallery.tld:443/upload/a.jpg', './', 'https://gallery.tld/')
+);
+Assert::same(
+    ['http://gallery.tld:80/', 'upload/a.jpg'],
+    PathAndUrlPolicy::splitGalleryUrl('http://gallery.tld:80/upload/a.jpg', './', 'http://gallery.tld/')
+);
+Assert::same(
+    ['//gallery.tld/', 'upload/a.jpg'],
+    PathAndUrlPolicy::splitGalleryUrl('//gallery.tld/upload/a.jpg', './', 'https://gallery.tld/')
+);
+Assert::same(
+    ['https://gallery.tld/', 'upload/user@photo.jpg'],
+    PathAndUrlPolicy::splitGalleryUrl('https://gallery.tld/upload/user@photo.jpg', './', 'https://gallery.tld/')
+);
+
+

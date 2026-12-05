@@ -333,4 +333,150 @@ $rHostRedir->createResponder()->sendError(new HttpException(403, 'Forbidden'), $
 Assert::same(302, $rHostRedir->status);
 Assert::same('https://cdn.example.com', $rHostRedir->getHeader('Location'));
 
+// 18. SEC-018: MIME-based active attachment and sandbox CSP enforcement (blocks Stored XSS via mime_types_for_ext)
+file_put_contents($root . '/upload/2026/track.gpx', '<gpx/>');
+file_put_contents($root . '/upload/2026/page.custom', '<html><script>alert(1)</script></html>');
+file_put_contents($root . '/upload/2026/script.mjs', 'alert(1)');
+file_put_contents($root . '/upload/2026/doc.custompdf', '%PDF-1.4');
+
+$customMimePhpCfg = Config::fromPiwigoConf([
+    'file_ext' => ['gpx', 'custom', 'mjs', 'custompdf', 'jpg'],
+    'mime_types_for_ext' => [
+        'gpx' => 'application/gpx+xml; charset=utf-8',
+        'custom' => 'TEXT/HTML; charset=UTF-8',
+        'mjs' => 'application/javascript',
+        'custompdf' => 'application/pdf',
+    ],
+]);
+$customMimeNginxCfg = Config::fromPiwigoConf([
+    'piwigo_privacy_redirect_header' => 'X-Accel-Redirect',
+    'file_ext' => ['gpx', 'custom', 'mjs', 'custompdf'],
+    'mime_types_for_ext' => [
+        'gpx' => 'application/gpx+xml',
+        'custom' => 'text/html',
+        'mjs' => 'text/javascript; charset=utf-8',
+        'custompdf' => 'application/pdf',
+    ],
+]);
+
+foreach (['./upload/2026/track.gpx', './upload/2026/page.custom', './upload/2026/script.mjs'] as $activePath) {
+    $rActPhp = new FakeResponse();
+    $rActPhp->createResponder()->serveFile($activePath, $root . '/', $customMimePhpCfg, ['REQUEST_METHOD' => 'GET']);
+    Assert::contains('attachment;', (string) $rActPhp->getHeader('Content-Disposition'));
+    Assert::contains('sandbox', (string) $rActPhp->getHeader('Content-Security-Policy'));
+
+    $rActNgx = new FakeResponse();
+    $rActNgx->createResponder()->serveFile($activePath, $root . '/', $customMimeNginxCfg, ['REQUEST_METHOD' => 'GET']);
+    Assert::contains('attachment;', (string) $rActNgx->getHeader('Content-Disposition'));
+    Assert::contains('sandbox', (string) $rActNgx->getHeader('Content-Security-Policy'));
+}
+
+// Custom MIME mapped to application/pdf gets sandbox CSP without forcing attachment
+$rCustomPdf = new FakeResponse();
+$rCustomPdf->createResponder()->serveFile('./upload/2026/doc.custompdf', $root . '/', $customMimePhpCfg, ['REQUEST_METHOD' => 'GET']);
+Assert::null($rCustomPdf->getHeader('Content-Disposition'));
+Assert::contains('sandbox', (string) $rCustomPdf->getHeader('Content-Security-Policy'));
+
+// 19. SEC-034: Redirect loop hardening (\, /./, /../, /<id>/, case-insensitive, action.php) + API/XHR/CORS 302 suppression
+$bsCfg = Config::fromPiwigoConf(['piwigo_privacy_default_redirect' => true]);
+$bsCfg->defaultImage = '/\\evil.com/trap.png';
+$rBs = new FakeResponse();
+$rBs->createResponder()->sendError(new HttpException(403, 'Forbidden'), $bsCfg, '/');
+Assert::same(403, $rBs->status);
+Assert::null($rBs->getHeader('Location'));
+
+foreach ([
+    '/./upload/2026/protected.jpg',
+    '/themes/../upload/2026/protected.jpg',
+    '/Upload/2026/protected.jpg',
+    '/42/upload/2026/protected.jpg',
+    '/42/i.php?/upload/a-me.jpg',
+    '/action.php?id=1&part=e',
+    '/ACTION.PHP?id=1',
+    '/plugins/piwigo_privacy/GET.PHP?img_id=1&file=a.jpg',
+    '/_Data/i/upload/a-me.jpg',
+] as $loopTarget) {
+    $loopCfg = Config::fromPiwigoConf([
+        'piwigo_privacy_default_redirect' => true,
+        'piwigo_privacy_default_image' => $loopTarget,
+    ]);
+    $rLoop = new FakeResponse();
+    $rLoop->createResponder()->sendError(new HttpException(403, 'Forbidden'), $loopCfg, '/');
+    Assert::same(403, $rLoop->status);
+    Assert::null($rLoop->getHeader('Location'));
+}
+
+// Normalized self-loop (/./ inside currentUriPath) suppresses 302
+$rNormSelfLoop = new FakeResponse();
+$rNormSelfLoop->createResponder()->sendError(
+    new HttpException(403, 'Forbidden'),
+    $relTargetCfg,
+    '/piwigo/',
+    'GET',
+    '/piwigo/themes/default/./denied.png',
+    false
+);
+Assert::same(403, $rNormSelfLoop->status);
+Assert::null($rNormSelfLoop->getHeader('Location'));
+
+// API/XHR/CORS callers receive 401/403 instead of 302 redirect
+foreach ([
+    ['HTTP_X_PIWIGO_API' => 'pkid-20261116-abcdef12345678901234:secret'],
+    ['HTTP_X_REQUESTED_WITH' => 'XMLHttpRequest'],
+    ['HTTP_X_REQUESTED_WITH' => 'xmlhttprequest'],
+    ['HTTP_SEC_FETCH_MODE' => 'cors'],
+    ['HTTP_SEC_FETCH_MODE' => 'CORS'],
+] as $apiServer) {
+    $rApiErr = new FakeResponse();
+    $rApiErr->createResponder()->sendError(new HttpException(401, 'Denied'), $redirCfg, '/', 'GET', '/upload/a.jpg', false, $apiServer);
+    Assert::same(401, $rApiErr->status);
+    Assert::null($rApiErr->getHeader('Location'));
+}
+
+// Normal non-CORS browser request still redirects
+$rNormalFetch = new FakeResponse();
+$rNormalFetch->createResponder()->sendError(
+    new HttpException(403, 'Denied'),
+    $redirCfg,
+    '/',
+    'GET',
+    '/upload/a.jpg',
+    false,
+    ['HTTP_SEC_FETCH_MODE' => 'no-cors']
+);
+Assert::same(302, $rNormalFetch->status);
+
+// 20. SEC-038: UTF-8 slash extraction & C1/Bidi override stripping in Content-Disposition
+$rBidi = new FakeResponse();
+$rBidi->createResponder()->serveFile(
+    './upload/2026/vector.svg',
+    $root . '/',
+    $phpCfg,
+    ['REQUEST_METHOD' => 'GET'],
+    false,
+    null,
+    "upload/2026/étoile\u{202E}gpj\u{2066}\u{0085}.svg",
+    true
+);
+$dispBidi = (string) $rBidi->getHeader('Content-Disposition');
+Assert::contains("filename*=UTF-8''%C3%A9toilegpj.svg", $dispBidi);
+Assert::notContains('%E2%80%AE', $dispBidi); // U+202E stripped
+Assert::notContains('%E2%81%A6', $dispBidi); // U+2066 stripped
+Assert::notContains('%C2%85', $dispBidi);    // U+0085 stripped
+
+// Invalid non-UTF-8 bytes in download filename are sanitized safely
+$rBadUtf8 = new FakeResponse();
+$rBadUtf8->createResponder()->serveFile(
+    './upload/2026/vector.svg',
+    $root . '/',
+    $phpCfg,
+    ['REQUEST_METHOD' => 'GET'],
+    false,
+    null,
+    "bad\xFF\xFEname.svg",
+    true
+);
+Assert::contains('filename="bad__name.svg"', (string) $rBadUtf8->getHeader('Content-Disposition'));
+
+
 

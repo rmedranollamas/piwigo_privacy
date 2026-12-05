@@ -153,41 +153,76 @@ final class PathAndUrlPolicy
             return [null, $url];
         }
 
+        if (str_contains($url, '\\')
+            || preg_match('/[\x00-\x1F\x7F]/', $url) === 1
+            || $url !== trim($url, " \t\n\r\0\x0B")
+        ) {
+            return [null, $url];
+        }
+
         if (str_starts_with($url, '//') || preg_match('/^[a-zA-Z][a-zA-Z0-9+.-]*:/', $url) === 1) {
-            if (preg_match('#^(?:https?:)?//#i', $url) !== 1) {
+            if (preg_match('#^(?:https?:)?//([^/?\#]*)#i', $url, $authMatch) !== 1) {
+                return [null, $url];
+            }
+            if (str_contains($authMatch[1], '@')) {
+                return [null, $url];
+            }
+
+            $parsedUrl = parse_url($url);
+            if (!is_array($parsedUrl)
+                || array_key_exists('user', $parsedUrl)
+                || array_key_exists('pass', $parsedUrl)
+            ) {
                 return [null, $url];
             }
 
             $refRoot = $absoluteRootUrl !== '' ? $absoluteRootUrl : $rootUrl;
-            $refHost = parse_url($refRoot, PHP_URL_HOST);
-            $urlHost = parse_url($url, PHP_URL_HOST);
+            $parsedRef = parse_url($refRoot);
+            if (!is_array($parsedRef)) {
+                return [null, $url];
+            }
+
+            $refHost = $parsedRef['host'] ?? null;
+            $urlHost = $parsedUrl['host'] ?? null;
             if (!is_string($refHost) || $refHost === '' || !is_string($urlHost) || strcasecmp($refHost, $urlHost) !== 0) {
                 return [null, $url];
             }
 
-            $refPort = parse_url($refRoot, PHP_URL_PORT);
-            $urlPort = parse_url($url, PHP_URL_PORT);
-            if ($refPort !== null && $urlPort !== null && $refPort !== $urlPort) {
+            $refScheme = isset($parsedRef['scheme']) ? strtolower($parsedRef['scheme']) : null;
+            $urlScheme = isset($parsedUrl['scheme']) ? strtolower($parsedUrl['scheme']) : null;
+            $refDefaultPort = self::defaultPortForScheme($refScheme ?? $urlScheme);
+            $urlDefaultPort = self::defaultPortForScheme($urlScheme ?? $refScheme);
+            $refPort = $parsedRef['port'] ?? null;
+            $urlPort = $parsedUrl['port'] ?? null;
+            $refEffPort = $refPort ?? $refDefaultPort;
+            $urlEffPort = $urlPort ?? $urlDefaultPort;
+
+            $sameScheme = ($refScheme === null || $urlScheme === null || $refScheme === $urlScheme);
+            if ($sameScheme) {
+                if ($refEffPort !== $urlEffPort) {
+                    return [null, $url];
+                }
+            } elseif ($refEffPort !== $refDefaultPort || $urlEffPort !== $urlDefaultPort) {
                 return [null, $url];
             }
 
-            $refRawPath = parse_url($refRoot, PHP_URL_PATH);
+            $refRawPath = $parsedRef['path'] ?? null;
             $refTrimmed = is_string($refRawPath) ? trim($refRawPath, '/') : '';
             $refPathWithSlash = $refTrimmed === '' ? '/' : '/' . $refTrimmed . '/';
 
-            $rawUrlPath = parse_url($url, PHP_URL_PATH);
+            $rawUrlPath = $parsedUrl['path'] ?? null;
             $urlPath = is_string($rawUrlPath) && $rawUrlPath !== '' ? $rawUrlPath : '/';
             if (!str_starts_with($urlPath, $refPathWithSlash)) {
                 return [null, $url];
             }
 
             $rel = self::stripRelativePrefixes(substr($urlPath, strlen($refPathWithSlash)), false);
-            $query = parse_url($url, PHP_URL_QUERY);
+            $query = $parsedUrl['query'] ?? null;
             if (is_string($query) && $query !== '') {
                 $rel .= '?' . $query;
             }
 
-            $scheme = parse_url($url, PHP_URL_SCHEME);
+            $scheme = $parsedUrl['scheme'] ?? null;
             $origin = (is_string($scheme) && $scheme !== '' ? $scheme . '://' : '//')
                 . $urlHost
                 . ($urlPort !== null ? ':' . $urlPort : '')
@@ -237,5 +272,14 @@ final class PathAndUrlPolicy
     {
         return str_starts_with($url, '//')
             || preg_match('/^[a-zA-Z][a-zA-Z0-9+.-]*:/', $url) === 1;
+    }
+
+    private static function defaultPortForScheme(?string $scheme): ?int
+    {
+        return match ($scheme) {
+            'http' => 80,
+            'https' => 443,
+            default => null,
+        };
     }
 }
