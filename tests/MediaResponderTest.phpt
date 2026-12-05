@@ -478,5 +478,38 @@ $rBadUtf8->createResponder()->serveFile(
 );
 Assert::contains('filename="bad__name.svg"', (string) $rBadUtf8->getHeader('Content-Disposition'));
 
+// 21. SEC-009 + SEC-034: Auto-detected subfolder ($config->basePath === null, $absoluteRootUrl = '/piwigo/' or 'https://gallery.tld/piwigo/')
+foreach (['/piwigo/', 'https://gallery.tld/piwigo/'] as $subAbsRoot) {
+    foreach ([
+        'upload/2026/denied.jpg',
+        '/piwigo/upload/2026/denied.jpg',
+        '/piwigo/action.php?id=1',
+        '/piwigo/i.php?/upload/2026/a-me.jpg',
+        '/piwigo/42/Upload/2026/denied.jpg',
+        'https://gallery.tld/piwigo/upload/2026/denied.jpg',
+    ] as $subLoopTarget) {
+        $subAutoCfg = Config::fromPiwigoConf([
+            'piwigo_privacy_default_redirect' => true,
+            'piwigo_privacy_default_image' => $subLoopTarget,
+        ]);
+        Assert::null($subAutoCfg->basePath);
+        $rSubLoop = new FakeResponse();
+        $rSubLoop->createResponder()->sendError(new HttpException(403, 'Forbidden'), $subAutoCfg, $subAbsRoot);
+        Assert::same(403, $rSubLoop->status);
+        Assert::null($rSubLoop->getHeader('Location'));
+    }
+
+    // Valid non-protected target inside subfolder still redirects 302 cleanly
+    $subValidCfg = Config::fromPiwigoConf([
+        'piwigo_privacy_default_redirect' => true,
+        'piwigo_privacy_default_image' => '/piwigo/themes/default/denied.png',
+    ]);
+    $rSubValid = new FakeResponse();
+    $rSubValid->createResponder()->sendError(new HttpException(403, 'Forbidden'), $subValidCfg, $subAbsRoot);
+    Assert::same(302, $rSubValid->status);
+    Assert::same('/piwigo/themes/default/denied.png', $rSubValid->getHeader('Location'));
+}
+
+
 
 

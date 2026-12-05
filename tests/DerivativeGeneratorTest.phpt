@@ -1120,6 +1120,70 @@ foreach ([2, 4] as $mirrorOrient) {
     Assert::false($mResCached->generatedNow);
 }
 
+// 22. Partial pwg_image stub (missing rotation static methods) falls back cleanly to EXIF/match orientation
+$partialScript = $root . '/_data/tmp/partial_pwg_image_test.php';
+$autoloadExport2 = var_export(realpath(__DIR__ . '/../include/autoload.php'), true);
+$rootExport2 = var_export($root . '/', true);
+file_put_contents($partialScript, <<<PHP
+<?php
+declare(strict_types=1);
+require_once {$autoloadExport2};
+final class SizingParams {
+    public function __construct(public array \$ideal_size, public float \$max_crop = 0.0, public ?array \$min_size = null) {}
+    public static function classic(int \$w, int \$h): self { return new self([\$w, \$h]); }
+}
+final class DerivativeParams {
+    public string \$type = 'stripped';
+    public int \$last_mod_time = 0;
+    public bool \$use_watermark = false;
+    public float \$sharpen = 0.0;
+    public function __construct(public SizingParams \$sizing) {}
+}
+final class ImageStdParams { public static int \$quality = 90; }
+class pwg_image { public static function get_library(?string \$l = null, ?string \$e = null): string { return 'gd'; } }
+
+\$cfg = PiwigoPrivacy\Config::fromPiwigoConf(['piwigo_privacy_mode' => 'nginx', 'piwigo_privacy_strip_metadata' => true]);
+\$m1 = PiwigoPrivacy\ResolvedMedia::forStrippedOriginal(
+    './upload/2026/small_orient6.jpg',
+    './_data/i/upload/2026/small_orient6_partial_exif-stripped.jpg',
+    ['id' => 630, 'path' => './upload/2026/small_orient6.jpg', 'width' => 200, 'height' => 100],
+    false
+);
+PiwigoPrivacy\DerivativeGenerator::ensureStrippedOriginal(\$m1->parsedDerivative, ['id' => 630, 'path' => './upload/2026/small_orient6.jpg', 'width' => 200, 'height' => 100], {$rootExport2}, \$cfg);
+\$d1 = getimagesize({$rootExport2} . '_data/i/upload/2026/small_orient6_partial_exif-stripped.jpg');
+
+\$m2 = PiwigoPrivacy\ResolvedMedia::forStrippedOriginal(
+    './upload/2026/small_orient6.jpg',
+    './_data/i/upload/2026/small_orient6_partial_code-stripped.jpg',
+    ['id' => 631, 'path' => './upload/2026/small_orient6.jpg', 'width' => 200, 'height' => 100, 'rotation' => 1],
+    false
+);
+PiwigoPrivacy\DerivativeGenerator::ensureStrippedOriginal(\$m2->parsedDerivative, ['id' => 631, 'path' => './upload/2026/small_orient6.jpg', 'width' => 200, 'height' => 100, 'rotation' => 1], {$rootExport2}, \$cfg);
+\$d2 = getimagesize({$rootExport2} . '_data/i/upload/2026/small_orient6_partial_code-stripped.jpg');
+echo \$d1[0] . 'x' . \$d1[1] . ',' . \$d2[0] . 'x' . \$d2[1];
+PHP);
+$pCmd = [PHP_BINARY];
+$covOut2 = getenv('PWG_COV_OUT_DIR');
+$covPrepend2 = getenv('PWG_COV_PREPEND');
+if (is_string($covOut2) && $covOut2 !== '' && is_string($covPrepend2) && is_file($covPrepend2)) {
+    $pCmd[] = '-d';
+    $pCmd[] = 'pcov.enabled=1';
+    $pCmd[] = '-d';
+    $pCmd[] = 'pcov.directory=' . realpath(__DIR__ . '/..');
+    $pCmd[] = '-d';
+    $pCmd[] = 'auto_prepend_file=' . $covPrepend2;
+}
+$pCmd[] = $partialScript;
+$pProc = proc_open($pCmd, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pPipes, null, $_ENV);
+Assert::type('resource', $pProc);
+$pOut = (string) stream_get_contents($pPipes[1]);
+$pErr = (string) stream_get_contents($pPipes[2]);
+fclose($pPipes[1]);
+fclose($pPipes[2]);
+Assert::same(0, proc_close($pProc), $pErr);
+Assert::same('100x200,100x200', $pOut);
+
+
 
 
 

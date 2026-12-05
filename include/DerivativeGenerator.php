@@ -698,7 +698,7 @@ final class DerivativeGenerator
 
         if (isset($elementInfo['rotation']) && is_numeric($elementInfo['rotation'])) {
             $rotCode = (int) $elementInfo['rotation'];
-            $angle = class_exists('pwg_image', false)
+            $angle = self::hasPwgImageMethod('get_rotation_angle_from_code')
                 ? (int) pwg_image::get_rotation_angle_from_code((string) $elementInfo['rotation'])
                 : match ($rotCode) {
                     1 => 270,
@@ -731,7 +731,7 @@ final class DerivativeGenerator
             }
         }
 
-        if (class_exists('pwg_image', false)) {
+        if (self::hasPwgImageMethod('get_rotation_angle')) {
             $detected = pwg_image::get_rotation_angle($srcFullPath);
             $rotationAngle = is_numeric($detected) ? (int) $detected : 0;
         } else {
@@ -746,7 +746,7 @@ final class DerivativeGenerator
             && is_numeric($elementInfo['id'])
             && \function_exists('single_update')
             && defined('IMAGES_TABLE')
-            && class_exists('pwg_image', false)
+            && self::hasPwgImageMethod('get_rotation_code_from_angle')
         ) {
             \single_update(
                 IMAGES_TABLE,
@@ -756,6 +756,11 @@ final class DerivativeGenerator
         }
 
         return ['angle' => $rotationAngle, 'flip' => $flip];
+    }
+
+    private static function hasPwgImageMethod(string $method): bool
+    {
+        return class_exists('pwg_image', false) && method_exists('pwg_image', $method);
     }
 
     /**

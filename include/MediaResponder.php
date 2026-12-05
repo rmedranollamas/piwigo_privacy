@@ -776,7 +776,14 @@ final class MediaResponder
 
         // Never redirect into a protected direct-media path, i.php, action.php, or get.php (ISM-015, SEC-034).
         $relFromBase = $normalizedTargetPath;
-        $baseTrimmed = trim($config->basePath ?? '', '/');
+        $rawBasePath = $config->basePath;
+        if ($rawBasePath === null && $absoluteRootUrl !== '') {
+            $absPath = parse_url($absoluteRootUrl, PHP_URL_PATH);
+            if (is_string($absPath) && $absPath !== '.' && $absPath !== './') {
+                $rawBasePath = self::normalizeRedirectPath($absPath);
+            }
+        }
+        $baseTrimmed = trim($rawBasePath ?? '', '/');
         if ($baseTrimmed !== '') {
             $basePrefix = '/' . $baseTrimmed . '/';
             if (strncasecmp($relFromBase, $basePrefix, strlen($basePrefix)) === 0) {
