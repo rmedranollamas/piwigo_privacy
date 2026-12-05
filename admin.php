@@ -11,6 +11,15 @@ global $conf, $template;
 
 $config = pwg_privacy_get_config();
 $rootUrl = PiwigoPrivacy\RequestParser::resolveBasePath($_SERVER, $config);
+if ($config->basePath === null && function_exists('get_absolute_root_url')) {
+    $pwgAbs = get_absolute_root_url(false);
+    if ($pwgAbs !== '' && preg_match('#/plugins/[^/]+/$#', $pwgAbs) !== 1) {
+        $parsedPath = parse_url($pwgAbs, PHP_URL_PATH);
+        $rootUrl = (is_string($parsedPath) && $parsedPath !== '')
+            ? '/' . ltrim(rtrim($parsedPath, '/') . '/', '/')
+            : '/';
+    }
+}
 
 $graphicsLibrary = 'unavailable';
 PiwigoPrivacy\DerivativeGenerator::ensureImageLibraryLoaded((string) constant('PHPWG_ROOT_PATH'));
@@ -35,6 +44,7 @@ if ($template instanceof Template) {
         'PWG_PRIVACY_PLUGIN_DIR' => $config->pluginDirName,
         'PWG_PRIVACY_REDIRECT_HEADER' => $config->redirectHeader ?? 'None (PHP Streaming)',
         'PWG_PRIVACY_INTERNAL_PREFIX' => $config->internalPrefix,
+        'PWG_PRIVACY_DEFAULT_REDIRECT' => $config->defaultRedirect,
         'PWG_PRIVACY_REWRITE_URLS' => $config->rewriteUrls ? 'Enabled' : 'Disabled (Transparent Gatekeeper)',
         'PWG_PRIVACY_DERIV_STYLE' => $derivStyleMap[$rawStyle] ?? (string) $rawStyle,
         'PWG_PRIVACY_CACHE_CONTROL' => $config->cacheControl,

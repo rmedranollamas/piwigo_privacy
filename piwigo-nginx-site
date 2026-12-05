@@ -1,66 +1,185 @@
 # Piwigo + piwigo_privacy (2026) — Hardened Production Nginx Server Configuration
 #
 # Key guarantees:
-# - Uses ^~ prefix locations on /upload/, /galleries/, /_data/i/ and /_pwg_priv/*
-#   so static regex caching rules (location ~* \.(jpg|png|webp|mp4)$) can NEVER
+# - Uses `merge_slashes on;` and regex-immune `=` / `^~` locations on /upload/, /galleries/,
+#   /_data/i/, /i.php, /i, and /_pwg_priv/* so static regex caching or PHP regex rules can NEVER
 #   bypass access control.
-# - Case-insensitive fallback gatekeeper protects SMB/CIFS/NAS mounts (/Upload/, /Galleries/).
-# - Blocks PATH_INFO execution bypasses on internal PHP files (\.inc\.php(?:/|$), /plugins/.*\.php(?:/|$)).
-# - Blocks symlink escapes inside the webroot via disable_symlinks on from=$document_root.
-# - Hands authorized media back to Nginx via scoped internal aliases (/_pwg_priv/{upload,galleries,_data/i}/).
+# - Case-insensitive fallback directory, plugin, PHP, and media gatekeeper rules protect
+#   SMB/CIFS/NAS/APFS/NTFS case-insensitive mounts (/Upload/, /Galleries/, /Local/, /.PHP).
+# - Blocks PATH_INFO execution bypasses on internal PHP files (\.inc\.php(?:/|$), /admin/.*\.php,
+#   /plugins/.*\.php), installer/upgrader scripts, dotfiles, and backup/log/archive/test artifacts
+#   while preserving /.well-known/acme-challenge/ for Let's Encrypt HTTP-01 TLS renewals.
+# - Restricts media/gatekeeper routes to GET/HEAD (`limit_except`) with `client_max_body_size 1k`,
+#   while keeping `client_max_body_size 128m` and POST enabled on Piwigo's core PHP routes (/ws.php).
+# - Blocks symlink escapes inside the webroot via `disable_symlinks on from=$document_root;`.
+# - Hands authorized media back to Nginx via scoped internal aliases (/_pwg_priv/{upload,galleries,_data/i}/)
+#   with `open_file_cache off;`, `gzip off;`, and forwarded security + `.svgz` `Content-Encoding` headers.
 #   (Theme & plugin derivatives are always materialized into _data/i/ and never served raw.)
-# - Sets client_max_body_size 128m for Piwigo's chunked uploaders (default 2MB > Nginx 1MB default).
-# - Locks down /local/, /install/, /include/, /_data/logs/, dotfiles, and backup/test files,
-#   while preserving /.well-known/acme-challenge/ for Let's Encrypt TLS renewals.
+# - Captures `$fastcgi_path_info` before `try_files` in the PHP handler to avoid Nginx Trac #321.
 #
 # Subfolder installs (e.g. https://example.com/piwigo/):
-#   Set $pwg_prefix "/piwigo"; below, prefix the external locations with /piwigo,
-#   and set a unique $conf['piwigo_privacy_internal_prefix'] if hosting multiple galleries on one server.
+#   1. Set `set $pwg_prefix "/piwigo";` below.
+#   2. Prefix EVERY annotated prefix (`^~`), exact (`=`), AND root-anchored regex (`~* ^/...`)
+#      location below with `/piwigo` (especially `/i.php`, `/i`, and the fallback gatekeeper regex).
+#   3. Keep internal `/_pwg_priv/*` locations root-anchored; set a unique
+#      `$conf['piwigo_privacy_internal_prefix']` per gallery when hosting multiple instances.
+#
+# Renamed plugin directory (e.g. `plugins/piwigo_privacy-master/`):
+#   PHP detects renamed plugin folders automatically, but you MUST update all 4 hardcoded
+#   `/plugins/piwigo_privacy/` references marked `PLUGIN-DIR [1/4]` .. `[4/4]` below.
+#
+# Custom in-webroot `$conf['upload_dir']` or `$conf['data_location']`:
+#   Add matching `^~` gatekeeper, `~*` fallback, and `/_pwg_priv/` `internal; alias` blocks for
+#   any custom in-webroot directory so Nginx never serves those paths statically.
+#   For out-of-webroot `../upload`, configure `$conf['piwigo_privacy_external_upload_prefix']`
+#   and uncomment the `/_pwg_priv_ext/upload/` template below.
+#
+# ----------------------------------------------------------------------
+# Recommended `http {}` Snippets (add inside /etc/nginx/nginx.conf `http {}`
+# or /etc/nginx/conf.d/piwigo-http.conf — NOT valid inside `server {}`):
+# ----------------------------------------------------------------------
+# http {
+# 	# Redact ?auth= and ?pshare= bearer tokens from $request and $http_referer before logging
+# 	# (pass 1 redacts auth=, pass 2 redacts pshare=, so requests carrying both are fully scrubbed).
+# 	map $request $pwg_log_request_1 {
+# 		default $request;
+# 		'~*^(?<pre>.*(?:[?&]|&amp;)auth=)[^& ]+(?<post>.*)$' '${pre}[REDACTED]${post}';
+# 	}
+# 	map $pwg_log_request_1 $pwg_log_request {
+# 		default $pwg_log_request_1;
+# 		'~*^(?<pre>.*(?:[?&]|&amp;)pshare=)[^& ]+(?<post>.*)$' '${pre}[REDACTED]${post}';
+# 	}
+# 	map $http_referer $pwg_log_referer_1 {
+# 		default $http_referer;
+# 		'~*^(?<pre>.*(?:[?&]|&amp;)auth=)[^& ]+(?<post>.*)$' '${pre}[REDACTED]${post}';
+# 	}
+# 	map $pwg_log_referer_1 $pwg_log_referer {
+# 		default $pwg_log_referer_1;
+# 		'~*^(?<pre>.*(?:[?&]|&amp;)pshare=)[^& ]+(?<post>.*)$' '${pre}[REDACTED]${post}';
+# 	}
+# 	log_format piwigo_redacted '$remote_addr - $remote_user [$time_local] '
+# 	                           '"$pwg_log_request" $status $body_bytes_sent '
+# 	                           '"$pwg_log_referer" "$http_user_agent"';
+#
+# 	# Rate-limit zones for media gatekeeper and dynamic derivative generation:
+# 	limit_req_zone $binary_remote_addr zone=pwg_media:10m rate=30r/s;
+# 	limit_req_zone $binary_remote_addr zone=pwg_deriv:10m rate=10r/s;
+# }
+#
+# ----------------------------------------------------------------------
+# Recommended Production Catch-All & HTTP->HTTPS Redirect `server {}` Blocks:
+# Uncomment in production, switch the main `server {}` below to `listen 443 ssl`,
+# and uncomment `Strict-Transport-Security` in `server {}`, `default.png`, and `/_pwg_priv/*`.
+# ----------------------------------------------------------------------
+# # Drop unknown Host headers to prevent Host-header poisoning of get_absolute_root_url():
+# server {
+# 	listen 80 default_server;
+# 	listen [::]:80 default_server;
+# 	server_name _;
+# 	return 444;
+# }
+# server {
+# 	listen 443 ssl default_server;
+# 	listen [::]:443 ssl default_server;
+# 	server_name _;
+# 	ssl_reject_handshake on;
+# }
+#
+# # Redirect cleartext HTTP to HTTPS while preserving Let's Encrypt ACME HTTP-01 challenges:
+# server {
+# 	listen 80;
+# 	listen [::]:80;
+# 	server_name piwigo.example.com;
+# 	root /var/www/piwigo;
+#
+# 	location ^~ /.well-known/acme-challenge/ {
+# 		default_type "text/plain";
+# 		try_files $uri =404;
+# 	}
+#
+# 	location / {
+# 		return 301 https://$host$request_uri;
+# 	}
+# }
 
 server {
+	# Local/CI HTTP listener — in production, replace with the TLS 1.2/1.3 directives below
+	# and enable the HTTP->HTTPS redirect and default_server blocks above.
 	listen 80;
 	listen [::]:80;
-	# For production TLS + HTTP/2 (and HTTP/3 if supported by your Nginx build):
 	# listen 443 ssl;
 	# listen [::]:443 ssl;
 	# http2 on;
 	# ssl_certificate     /etc/letsencrypt/live/piwigo.example.com/fullchain.pem;
 	# ssl_certificate_key /etc/letsencrypt/live/piwigo.example.com/privkey.pem;
-	# Note on Nginx add_header inheritance: any location block with add_header drops
-	# server-level add_header directives (such as Strict-Transport-Security or Alt-Svc).
-	# Repeat HSTS / Alt-Svc inside /_pwg_priv/* (or use add_header_inherit merge; on Nginx >= 1.29.3).
+	# ssl_protocols       TLSv1.2 TLSv1.3;
+	# ssl_prefer_server_ciphers off;
+	# ssl_session_timeout 1d;
+	# ssl_session_cache   shared:SSL:10m;
+	# ssl_session_tickets off;
 
 	server_name piwigo.localhost;
 	root /var/www/piwigo;
 
 	index index.php index.html index.htm;
 
+	# Explicit slash collapsing prevents `//upload/` / `//i.php` bypasses even if `http {}` sets `merge_slashes off;`.
+	merge_slashes on;
+
+	# Hide server/runtime version headers and avoid duplicating baseline headers already emitted by PHP
+	# (FastCGI $upstream_http_* variables remain intact for X-Accel-Redirect forwarding below).
+	server_tokens off;
+	fastcgi_hide_header X-Powered-By;
+	fastcgi_hide_header X-Content-Type-Options;
+	fastcgi_hide_header Referrer-Policy;
+
+	# Baseline browser security headers for Piwigo HTML, admin, and public static pages.
+	# IMPORTANT (Nginx add_header inheritance): on Nginx < 1.29.3, any location block containing
+	# its own `add_header` directive drops ALL server-level `add_header` directives.
+	# Repeat `Strict-Transport-Security` (when TLS is enabled) and baseline headers inside BOTH
+	# `location = /plugins/piwigo_privacy/default.png` AND every `/_pwg_priv/*` block below.
+	# (If using `add_header_inherit merge;` on Nginx >= 1.29.3, do not duplicate headers already
+	# emitted in `/_pwg_priv/*` or `default.png`.)
+	add_header X-Content-Type-Options "nosniff" always;
+	add_header X-Frame-Options "SAMEORIGIN" always;
+	add_header Referrer-Policy "same-origin" always;
+	# Uncomment once HTTPS is verified (and uncomment the matching HSTS lines in default.png & /_pwg_priv/*):
+	# add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+
 	# Prevent symlink escapes across synchronized galleries/ and upload/ trees.
+	# Note: this also rejects symlinks pointing outside $document_root (including symlinked
+	# plugins/piwigo_privacy or external symlinks in galleries/, which PHP also rejects).
+	# Prefer OS bind mounts (`mount --bind`) over symlinks for external storage or shared plugin trees.
 	disable_symlinks on from=$document_root;
 
 	# Piwigo's chunked web uploader defaults to 2MB chunks (exceeds Nginx 1MB default).
+	# Media/gatekeeper routes below tighten this to 1k alongside `limit_except GET HEAD`.
 	client_max_body_size 128m;
 
+	# In production with ?auth= or ?pshare= links, switch to the redacted format from `http {}` above:
+	# access_log /var/log/nginx/piwigo.access.log piwigo_redacted;
 	access_log /var/log/nginx/piwigo.access.log;
 	error_log  /var/log/nginx/piwigo.error.log;
 
-	# Adjust to match your PHP 8.2+ FPM socket or TCP upstream (e.g. 127.0.0.1:9000).
+	# Adjust to match your patched PHP 8.3+ (PHP 8.2 reaches security EOL 2026-12-31) FPM socket or TCP upstream.
 	set $php_fpm_upstream unix:/run/php-fpm/www.sock;
+	# Subfolder install (e.g. /piwigo): set $pwg_prefix "/piwigo"; and prefix every annotated location below.
 	set $pwg_prefix       "";
+	# PLUGIN-DIR [1/4]: update /plugins/piwigo_privacy/ if installed under a non-standard folder name.
 	set $pwg_get          "$pwg_prefix/plugins/piwigo_privacy/get.php";
 
 	location / {
 		try_files $uri $uri/ =404;
 	}
 
-	# Allow ACME HTTP-01 TLS certificate validation challenges.
+	# Allow ACME HTTP-01 TLS certificate validation challenges (uses ^~ so `location ~ /\.` below cannot block it).
 	location ^~ /.well-known/acme-challenge/ {
 		default_type "text/plain";
 		try_files $uri =404;
 	}
 
-	# Block hidden files (.htaccess, .git, .env, editor swap files, etc.).
-	location ~ /\.(?!well-known/) {
+	# Block ALL hidden files and dot-directories (.htaccess, .git, .env, /.well-known/*.php, etc.).
+	location ~ /\. {
 		access_log off;
 		log_not_found off;
 		deny all;
@@ -69,6 +188,7 @@ server {
 	# ------------------------------------------------------------------
 	# Hardened Access Lockdown for Non-Public Core & Local Directories
 	# Blocks ALL file types (config backups, .sql, watermarks, logs, templates_c).
+	# Subfolder install: prefix every `^~` location below with /piwigo (e.g. `^~ /piwigo/local/`).
 	# ------------------------------------------------------------------
 	location ^~ /local/ {
 		deny all;
@@ -94,21 +214,41 @@ server {
 		deny all;
 	}
 
-	# Combined public CSS/JS assets MUST remain publicly readable.
-	# Uses `expires` rather than `add_header Cache-Control` to avoid duplicate headers & preserve server HSTS.
+	# Combined public CSS/JS assets MUST remain publicly readable (restricted strictly to .css and .js).
+	# Uses `expires` rather than `add_header` so server-level nosniff and HSTS are inherited without duplicates.
+	# Subfolder install: prefix with /piwigo (e.g. `location ^~ /piwigo/_data/combined/`).
 	location ^~ /_data/combined/ {
-		expires 30d;
-		try_files $uri =404;
+		location ~* \.(?:css|js)$ {
+			expires 30d;
+			try_files $uri =404;
+		}
+		return 403;
 	}
 
 	# Block private _data subdirectories (cache, logs, templates_c, tmp, updates).
 	# NOTE: /_data/i/ is matched separately below as a more specific ^~ prefix.
+	# Custom `$conf['data_location']`: add a matching `^~ /<data_location>/` lockdown block.
+	# Subfolder install: prefix with /piwigo (e.g. `location ^~ /piwigo/_data/`).
 	location ^~ /_data/ {
 		deny all;
 	}
 
-	# Block backup, SQL dump, template, test, and lock artifacts gallery-wide.
-	location ~* (?:\.(?:bak|orig|old|save|sql|swp|phpt|tpl|neon|dist|lock)|~)$ {
+	# Case-insensitive fallback directory lockdown for SMB/CIFS/NAS/APFS/NTFS mounts.
+	# Placed above static/PHP regexes while `^~` blocks above retain regex immunity on Linux.
+	# Subfolder install: prefix with /piwigo (e.g. `^/piwigo/(?:(?:local|...)(?:/|$)|_data(?:/(?!combined/|i/)|$))`).
+	location ~* ^/(?:(?:local|install|include|tools|doc|template-extension)(?:/|$)|_data(?:/(?!combined/|i/)|$)) {
+		deny all;
+	}
+
+	# Block backup, SQL dump, log, config, script, archive, template, test, and lock artifacts gallery-wide.
+	# (`^~` blocks on /upload/ and /galleries/ stay immune, so authorized media archives still route to get.php.)
+	location ~* (?:\.(?:bak|orig|old|save|sql|swp|phpt|tpl|neon|dist|lock|log|ini|sh|gz|bz2|zst|tgz)|~)$ {
+		deny all;
+	}
+
+	# Block web access to installer/upgrader scripts post-install (temporarily comment out during upgrades).
+	# Subfolder install: prefix with /piwigo (e.g. `^/piwigo/(?:install|upgrade|upgrade_feed)\.php(?:/|$)`).
+	location ~* ^/(?:install|upgrade|upgrade_feed)\.php(?:/|$) {
 		deny all;
 	}
 
@@ -117,20 +257,27 @@ server {
 		deny all;
 	}
 
-	location ~* ^/(?:plugins|themes|language|admin/include|admin/themes)/.*\.php(?:/|$) {
+	# Blocks internal PHP files under /plugins/, /themes/, /language/, /admin/, and /_data/ (root /admin.php stays reachable).
+	# Subfolder install: prefix with /piwigo (e.g. `^/piwigo/(?:plugins|themes|language|admin|_data)/.*\.php(?:/|$)`).
+	location ~* ^/(?:plugins|themes|language|admin|_data)/.*\.php(?:/|$) {
 		deny all;
 	}
 
-	# Note: if installed under a non-standard folder (e.g. piwigo_privacy-master),
-	# update /plugins/piwigo_privacy/ below to match the actual directory name.
-	location ~ ^/plugins/piwigo_privacy/(?!get\.php$|default\.png$) {
+	# PLUGIN-DIR [2/4] & Subfolder install: update /plugins/piwigo_privacy/ (and prefix with /piwigo if needed).
+	location ~* ^/plugins/piwigo_privacy/(?!get\.php$|default\.png$) {
 		deny all;
 	}
 
+	# PLUGIN-DIR [3/4] & Subfolder install: update /plugins/piwigo_privacy/ (and prefix with /piwigo if needed).
 	# Prevent mobile image libraries (SDWebImage/Glide) from caching the denied placeholder.
+	# Repeats baseline security headers (and HSTS when TLS is enabled) because `add_header` in a
+	# location drops server-level `add_header` directives on Nginx < 1.29.3.
 	location = /plugins/piwigo_privacy/default.png {
 		add_header Cache-Control "private, no-store" always;
 		add_header X-Content-Type-Options "nosniff" always;
+		add_header X-Frame-Options "SAMEORIGIN" always;
+		add_header Referrer-Policy "same-origin" always;
+		# add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
 		try_files $uri =404;
 	}
 
@@ -139,76 +286,182 @@ server {
 	# Only callable internally by get.php / action.php; immune to regex overrides (^~).
 	# Must stay aligned with $conf['piwigo_privacy_internal_prefix'] = '/_pwg_priv/'.
 	# Nginx strips non-redirect upstream FastCGI headers on X-Accel-Redirect, so security
-	# headers, Vary, and CSP are forwarded here from $upstream_http_*.
+	# headers, Vary, CSP, and .svgz Content-Encoding are forwarded here from $upstream_http_*.
+	# Repeat HSTS here when TLS is enabled (add_header overrides server-level add_header).
 	# ------------------------------------------------------------------
 	location ^~ /_pwg_priv/upload/ {
 		internal;
 		alias /var/www/piwigo/upload/;
+		open_file_cache off;
+		gzip off;
 		add_header Vary $upstream_http_vary always;
 		add_header X-Content-Type-Options $upstream_http_x_content_type_options always;
+		add_header X-Frame-Options "SAMEORIGIN" always;
 		add_header Cross-Origin-Resource-Policy $upstream_http_cross_origin_resource_policy always;
 		add_header Referrer-Policy $upstream_http_referrer_policy always;
 		add_header Content-Security-Policy $upstream_http_content_security_policy always;
+		add_header Content-Encoding $upstream_http_content_encoding always;
+		# add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
 	}
 
 	location ^~ /_pwg_priv/galleries/ {
 		internal;
 		alias /var/www/piwigo/galleries/;
+		open_file_cache off;
+		gzip off;
 		add_header Vary $upstream_http_vary always;
 		add_header X-Content-Type-Options $upstream_http_x_content_type_options always;
+		add_header X-Frame-Options "SAMEORIGIN" always;
 		add_header Cross-Origin-Resource-Policy $upstream_http_cross_origin_resource_policy always;
 		add_header Referrer-Policy $upstream_http_referrer_policy always;
 		add_header Content-Security-Policy $upstream_http_content_security_policy always;
+		add_header Content-Encoding $upstream_http_content_encoding always;
+		# add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
 	}
 
 	location ^~ /_pwg_priv/_data/i/ {
 		internal;
 		alias /var/www/piwigo/_data/i/;
+		open_file_cache off;
+		gzip off;
 		add_header Vary $upstream_http_vary always;
 		add_header X-Content-Type-Options $upstream_http_x_content_type_options always;
+		add_header X-Frame-Options "SAMEORIGIN" always;
 		add_header Cross-Origin-Resource-Policy $upstream_http_cross_origin_resource_policy always;
 		add_header Referrer-Policy $upstream_http_referrer_policy always;
 		add_header Content-Security-Policy $upstream_http_content_security_policy always;
+		add_header Content-Encoding $upstream_http_content_encoding always;
+		# add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
 	}
 
+	# Optional: Out-of-webroot `$conf['upload_dir'] = '../upload'` with
+	# `$conf['piwigo_privacy_external_upload_prefix'] = '/_pwg_priv_ext/'`.
+	# MediaResponder retains the leading `upload/` segment, redirecting to `/_pwg_priv_ext/upload/...`.
+	# location ^~ /_pwg_priv_ext/upload/ {
+	# 	internal;
+	# 	alias /var/www/upload/;
+	# 	open_file_cache off;
+	# 	gzip off;
+	# 	add_header Vary $upstream_http_vary always;
+	# 	add_header X-Content-Type-Options $upstream_http_x_content_type_options always;
+	# 	add_header X-Frame-Options "SAMEORIGIN" always;
+	# 	add_header Cross-Origin-Resource-Policy $upstream_http_cross_origin_resource_policy always;
+	# 	add_header Referrer-Policy $upstream_http_referrer_policy always;
+	# 	add_header Content-Security-Policy $upstream_http_content_security_policy always;
+	# 	add_header Content-Encoding $upstream_http_content_encoding always;
+	# 	# add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+	# }
+
 	# ------------------------------------------------------------------
-	# Transparent Privacy Gatekeeper (Canonical Media + i.php Derivatives)
-	# Notice ^~ halts regex matching so static-caching regex blocks cannot leak files.
+	# Transparent Privacy Gatekeeper (Canonical Media + i.php / /i Derivatives)
+	# Notice `=` and `^~` halt regex matching so static-caching or PHP regex blocks cannot leak files.
+	# Subfolder install: prefix EVERY location below with /piwigo (e.g. `^~ /piwigo/upload/`, `= /piwigo/i.php`).
+	# Custom in-webroot `$conf['upload_dir']` / `$conf['data_location']`: add matching `^~` blocks here.
 	# ------------------------------------------------------------------
 	location ^~ /upload/ {
+		limit_except GET HEAD { deny all; }
+		client_max_body_size 1k;
+		# limit_req zone=pwg_media burst=60 nodelay;
 		include fastcgi_params;
+		fastcgi_param HTTP_PROXY      "";
 		fastcgi_param SCRIPT_FILENAME $document_root$pwg_get;
 		fastcgi_param SCRIPT_NAME     $pwg_get;
 		fastcgi_pass  $php_fpm_upstream;
 	}
 
 	location ^~ /galleries/ {
+		limit_except GET HEAD { deny all; }
+		client_max_body_size 1k;
+		# limit_req zone=pwg_media burst=60 nodelay;
 		include fastcgi_params;
+		fastcgi_param HTTP_PROXY      "";
 		fastcgi_param SCRIPT_FILENAME $document_root$pwg_get;
 		fastcgi_param SCRIPT_NAME     $pwg_get;
 		fastcgi_pass  $php_fpm_upstream;
 	}
 
 	location ^~ /_data/i/ {
+		limit_except GET HEAD { deny all; }
+		client_max_body_size 1k;
+		# limit_req zone=pwg_deriv burst=20 nodelay;
 		include fastcgi_params;
+		fastcgi_param HTTP_PROXY      "";
 		fastcgi_param SCRIPT_FILENAME $document_root$pwg_get;
 		fastcgi_param SCRIPT_NAME     $pwg_get;
 		fastcgi_pass  $php_fpm_upstream;
 	}
 
-	# Case-insensitive fallback gatekeeper: routes i.php / clean /i, legacy /<id>/... URLs,
-	# and protects SMB/CIFS/NAS case-insensitive mounts (/Upload/, /Galleries/).
+	# Dedicated exact (`=`) and regex-immune (`^~`) locations for i.php and clean /i derivatives
+	# so an earlier PHP or static regex can never bypass get.php to execute core i.php directly.
+	# Subfolder install: prefix all 4 locations below with /piwigo.
+	location = /i.php {
+		limit_except GET HEAD { deny all; }
+		client_max_body_size 1k;
+		# limit_req zone=pwg_deriv burst=20 nodelay;
+		include fastcgi_params;
+		fastcgi_param HTTP_PROXY      "";
+		fastcgi_param SCRIPT_FILENAME $document_root$pwg_get;
+		fastcgi_param SCRIPT_NAME     $pwg_get;
+		fastcgi_pass  $php_fpm_upstream;
+	}
+
+	location ^~ /i.php/ {
+		limit_except GET HEAD { deny all; }
+		client_max_body_size 1k;
+		# limit_req zone=pwg_deriv burst=20 nodelay;
+		include fastcgi_params;
+		fastcgi_param HTTP_PROXY      "";
+		fastcgi_param SCRIPT_FILENAME $document_root$pwg_get;
+		fastcgi_param SCRIPT_NAME     $pwg_get;
+		fastcgi_pass  $php_fpm_upstream;
+	}
+
+	location = /i {
+		limit_except GET HEAD { deny all; }
+		client_max_body_size 1k;
+		# limit_req zone=pwg_deriv burst=20 nodelay;
+		include fastcgi_params;
+		fastcgi_param HTTP_PROXY      "";
+		fastcgi_param SCRIPT_FILENAME $document_root$pwg_get;
+		fastcgi_param SCRIPT_NAME     $pwg_get;
+		fastcgi_pass  $php_fpm_upstream;
+	}
+
+	location ^~ /i/ {
+		limit_except GET HEAD { deny all; }
+		client_max_body_size 1k;
+		# limit_req zone=pwg_deriv burst=20 nodelay;
+		include fastcgi_params;
+		fastcgi_param HTTP_PROXY      "";
+		fastcgi_param SCRIPT_FILENAME $document_root$pwg_get;
+		fastcgi_param SCRIPT_NAME     $pwg_get;
+		fastcgi_pass  $php_fpm_upstream;
+	}
+
+	# Case-insensitive fallback gatekeeper: routes legacy /<id>/... URLs and protects
+	# SMB/CIFS/NAS/APFS/NTFS case-insensitive mounts (/Upload/, /Galleries/, /_Data/i/, /I.PHP).
+	# ORDERING REQUIREMENT: this regex MUST remain ABOVE all static asset and `\.php` regexes.
+	# Subfolder install: prefix with /piwigo (e.g. `^/piwigo/(?:[1-9]\d*/)?(?:upload|galleries|_data/i|i(?:\.php)?)(?:/|$)`).
 	location ~* ^/(?:[1-9]\d*/)?(?:upload|galleries|_data/i|i(?:\.php)?)(?:/|$) {
+		limit_except GET HEAD { deny all; }
+		client_max_body_size 1k;
+		# limit_req zone=pwg_media burst=60 nodelay;
 		include fastcgi_params;
+		fastcgi_param HTTP_PROXY      "";
 		fastcgi_param SCRIPT_FILENAME $document_root$pwg_get;
 		fastcgi_param SCRIPT_NAME     $pwg_get;
 		fastcgi_pass  $php_fpm_upstream;
 	}
 
+	# PLUGIN-DIR [4/4] & Subfolder install: update /plugins/piwigo_privacy/ (and prefix with /piwigo if needed).
 	# Explicit entrypoint for PHP fallback mode or direct health check.
 	location = /plugins/piwigo_privacy/get.php {
+		limit_except GET HEAD { deny all; }
+		client_max_body_size 1k;
+		# limit_req zone=pwg_media burst=60 nodelay;
 		try_files $uri =404;
 		include fastcgi_params;
+		fastcgi_param HTTP_PROXY      "";
 		fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
 		fastcgi_param SCRIPT_NAME     $fastcgi_script_name;
 		fastcgi_pass  $php_fpm_upstream;
@@ -216,7 +469,7 @@ server {
 
 	# ------------------------------------------------------------------
 	# Optional Static Asset Caching for Public UI Files ONLY
-	# Safe because ^~ above protects /upload/, /galleries/, /_data/i/, and /_pwg_priv/.
+	# Safe because `=` / `^~` above protect /upload/, /galleries/, /_data/i/, /i.php, /i, and /_pwg_priv/.
 	# ------------------------------------------------------------------
 	location ~* \.(?:css|js|woff2?|ttf|eot|ico)$ {
 		expires 7d;
@@ -224,12 +477,15 @@ server {
 	}
 
 	# Standard Piwigo PHP execution (supports clean URLs /index.php/category/...).
-	location ~ [^/]\.php(?:/|$) {
+	# Uses ~* for case-insensitive filesystems and captures $fastcgi_path_info before try_files (Nginx Trac #321).
+	location ~* [^/]\.php(?:/|$) {
 		fastcgi_split_path_info ^(.+?\.php)(/.*)$;
+		set $path_info $fastcgi_path_info;
 		try_files $fastcgi_script_name =404;
 		include fastcgi_params;
 		fastcgi_index index.php;
-		fastcgi_param PATH_INFO       $fastcgi_path_info;
+		fastcgi_param HTTP_PROXY      "";
+		fastcgi_param PATH_INFO       $path_info;
 		fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
 		fastcgi_param SCRIPT_NAME     $fastcgi_script_name;
 		fastcgi_pass  $php_fpm_upstream;
