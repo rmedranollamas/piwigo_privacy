@@ -29,6 +29,10 @@ function pwg_db_real_escape_string(string $s): string { return addslashes($s); }
 function trigger_notify(string $e, mixed ...$args): void { $GLOBALS['auth_mock']['notify_calls'][] = $e; }
 function auth_key_login(string $key, bool $byHeader = false): bool
 {
+    if ($key === 'zero_uid_key:secret_value_1234') {
+        $GLOBALS['user'] = [];
+        return true;
+    }
     $uid = $GLOBALS['auth_mock']['valid_keys'][$key] ?? null;
     if ($uid === null) {
         return false;
@@ -277,3 +281,81 @@ Assert::exception(
     401
 );
 
+// auth_key_login returning true without populating positive user['id'] fails closed with 401
+$GLOBALS['user'] = [];
+$zeroUidRef = [];
+Assert::exception(
+    static fn () => Authenticator::authenticate(['HTTP_X_PIWIGO_API' => 'zero_uid_key:secret_value_1234'], $zeroUidRef),
+    HttpException::class,
+    'Invalid api_key',
+    401
+);
+
+// Non-array global $user is initialized cleanly in handleEarlyUserInit()
+$GLOBALS['user'] = null;
+Authenticator::handleEarlyUserInit([]);
+Assert::same([], $GLOBALS['user']);
+
+// Stateless scrub sets $bootStateless=true so authenticate() with $hadSessionCookie=null destroys orphan session even if session_name cookie exists
+$sGet = [];
+$sPost = [];
+$sReq = [];
+$sessName = session_name();
+$sCookie = $sessName !== false ? [$sessName => 'spoof_sid'] : [];
+$sServer = ['HTTP_X_PIWIGO_API' => 'pkid-20261116-abcdef12345678901234:0123456789abcdef0123456789abcdef01234567'];
+Authenticator::scrubBootstrapSuperglobals($sGet, $sPost, $sReq, $sCookie, $sServer);
+@session_start();
+$statelessNullCookieRef = [];
+$statelessP = Authenticator::authenticate($sServer, $statelessNullCookieRef, null, null);
+Assert::same(1, $statelessP->userId);
+Assert::notSame(PHP_SESSION_ACTIVE, session_status());
+
+// Subprocess verifying fail-closed 401 when auth_key_login/build_user are unavailable, and addslashes fallback when pwg_db_real_escape_string is absent
+$autoloadAuth = var_export(realpath(__DIR__ . '/../include/autoload.php'), true);
+$runAuthSub = static function (string $code): string {
+    $script = tempnam(sys_get_temp_dir(), 'pwg_auth_sub_');
+    Assert::type('string', $script);
+    file_put_contents($script, "<?php\n" . $code);
+    try {
+        $cmd = [PHP_BINARY];
+        $covOut = getenv('PWG_COV_OUT_DIR');
+        $covPrepend = getenv('PWG_COV_PREPEND');
+        if (is_string($covOut) && $covOut !== '' && is_string($covPrepend) && is_file($covPrepend)) {
+            $cmd[] = '-d';
+            $cmd[] = 'pcov.enabled=1';
+            $cmd[] = '-d';
+            $cmd[] = 'pcov.directory=' . realpath(__DIR__ . '/..');
+            $cmd[] = '-d';
+            $cmd[] = 'auto_prepend_file=' . $covPrepend;
+        }
+        $cmd[] = $script;
+        $proc = proc_open($cmd, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, null, $_ENV);
+        Assert::type('resource', $proc);
+        $out = (string) stream_get_contents($pipes[1]);
+        $err = (string) stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        Assert::same(0, proc_close($proc), $err);
+        return $out;
+    } finally {
+        @unlink($script);
+    }
+};
+
+$noAuthFnOut = $runAuthSub(
+    'require ' . $autoloadAuth . '; '
+    . '$u = []; '
+    . 'try { PiwigoPrivacy\Authenticator::authenticate(["HTTP_X_PIWIGO_API" => "pkid-20261116-abcdef12345678901234:0123456789abcdef0123456789abcdef01234567"], $u); } '
+    . 'catch (PiwigoPrivacy\HttpException $e) { echo $e->statusCode . ":" . $e->getMessage(); }'
+);
+Assert::same('401:API key authentication unavailable', $noAuthFnOut);
+
+$addslashesOut = $runAuthSub(
+    'require ' . $autoloadAuth . '; '
+    . 'function auth_key_login(string $k, bool $b = false): bool { $GLOBALS["user"] = ["id" => 9]; return true; } '
+    . 'function build_user(int $id, bool $c = true): array { return ["id" => $id, "level" => 1, "forbidden_categories" => "", "enabled_high" => "false"]; } '
+    . '$u = []; '
+    . '$p = PiwigoPrivacy\Authenticator::authenticate(["HTTP_X_PIWIGO_API" => "test_key:test_secret_1234"], $u); '
+    . 'echo $p->userId;'
+);
+Assert::same('9', $addslashesOut);

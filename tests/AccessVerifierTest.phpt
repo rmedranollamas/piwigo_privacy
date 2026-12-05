@@ -121,6 +121,9 @@ function pwg_query(string $sql): MockDbResult
                 }
             }
         }
+        foreach (($st['extra_format_rows'] ?? []) as $extraFmt) {
+            $rows[] = $extraFmt;
+        }
         return new MockDbResult($rows);
     }
     if (str_contains($sql, 'FROM `' . IMAGES_TABLE . '`') && str_contains($sql, 'WHERE path IN (')) {
@@ -133,6 +136,9 @@ function pwg_query(string $sql): MockDbResult
             if (in_array(strtolower($row['path']), $targetsLower, true)) {
                 $matched[] = $row;
             }
+        }
+        foreach (($st['extra_path_rows'] ?? []) as $extraPathRow) {
+            $matched[] = $extraPathRow;
         }
         return new MockDbResult($matched);
     }
@@ -148,6 +154,9 @@ function pwg_query(string $sql): MockDbResult
                     break;
                 }
             }
+        }
+        foreach (($st['extra_like_rows'] ?? []) as $extraLikeRow) {
+            $matched[] = $extraLikeRow;
         }
         return new MockDbResult($matched);
     }
@@ -1415,6 +1424,36 @@ ImageStdParams::$type_map = $savedMap3;
 
 // SEC-010: Subprocess verifying authorizeImageAccess fails closed (403) when get_sql_condition_FandF is unavailable!
 $autoloadReal = realpath(__DIR__ . '/../include/autoload.php');
+$runAvSub = static function (string $snippet): string {
+    $script = tempnam(sys_get_temp_dir(), 'pwg_av_sub_');
+    Assert::type('string', $script);
+    file_put_contents($script, "<?php\n" . $snippet);
+    try {
+        $cmd = [PHP_BINARY];
+        $covOut = getenv('PWG_COV_OUT_DIR');
+        $covPrepend = getenv('PWG_COV_PREPEND');
+        if (is_string($covOut) && $covOut !== '' && is_string($covPrepend) && is_file($covPrepend)) {
+            $cmd[] = '-d';
+            $cmd[] = 'pcov.enabled=1';
+            $cmd[] = '-d';
+            $cmd[] = 'pcov.directory=' . realpath(__DIR__ . '/..');
+            $cmd[] = '-d';
+            $cmd[] = 'auto_prepend_file=' . $covPrepend;
+        }
+        $cmd[] = $script;
+        $proc = proc_open($cmd, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, null, $_ENV);
+        Assert::type('resource', $proc);
+        $out = (string) stream_get_contents($pipes[1]);
+        $err = (string) stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        Assert::same(0, proc_close($proc), $err);
+        return $out;
+    } finally {
+        @unlink($script);
+    }
+};
+
 $noFandfSnippet = 'require ' . var_export($autoloadReal, true) . '; '
     . 'define("IMAGES_TABLE", "piwigo_images"); define("IMAGE_CATEGORY_TABLE", "piwigo_image_category"); '
     . 'function pwg_query(string $q): array { return [["id" => 1, "path" => "./upload/2026/a.jpg", "level" => 0]]; } '
@@ -1423,14 +1462,7 @@ $noFandfSnippet = 'require ' . var_export($autoloadReal, true) . '; '
     . '$p = new PiwigoPrivacy\AuthenticatedPrincipal(5, false, false, true, 4, false, "", "NOT IN", "", true); '
     . 'try { PiwigoPrivacy\AccessVerifier::verify(PiwigoPrivacy\RequestParser::parse(["REQUEST_URI" => "/upload/2026/a.jpg"], $cfg), $cfg, $p, "./"); echo "LEAKED"; } '
     . 'catch (PiwigoPrivacy\HttpException $e) { echo $e->statusCode . ":" . $e->getMessage(); }';
-$nfProc = proc_open([PHP_BINARY, '-r', $noFandfSnippet], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $nfPipes);
-Assert::type('resource', $nfProc);
-$nfOut = stream_get_contents($nfPipes[1]);
-$nfErr = stream_get_contents($nfPipes[2]);
-fclose($nfPipes[1]);
-fclose($nfPipes[2]);
-Assert::same(0, proc_close($nfProc), (string) $nfErr);
-Assert::same('403:Access control unavailable', $nfOut);
+Assert::same('403:Access control unavailable', $runAvSub($noFandfSnippet));
 
 // SEC-005: Non-picture_ext high-res originals with NULL representative_ext AND small dims (Piwigo SrcImage::is_mimetype() 128x128 icon bypass!)
 // MUST be unconditionally denied for non-HD users on BOTH verify() and assertActionDownloadResolutionPermitted(part: 'e'), while HD users succeed!
@@ -1511,16 +1543,92 @@ $mimeSnippet = 'require ' . var_export($autoloadReal, true) . '; '
     . '$m = PiwigoPrivacy\ResolvedMedia::forGalleryDerivative($pd, ["id" => 1, "path" => "./upload/2026/a.tif"], false); '
     . 'try { PiwigoPrivacy\AccessVerifier::assertDerivativeFallbackPermitted($m, new PiwigoPrivacy\DerivativeResult("./upload/2026/pwg_representative/a.jpg", false, unchangedFallback: true), 403); $r[] = "LEAK_FB"; } catch (PiwigoPrivacy\HttpException $e) { $r[] = "FB:" . $e->statusCode; } '
     . 'echo implode(",", $r);';
-$mimeProc = proc_open([PHP_BINARY, '-r', $mimeSnippet], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $mPipes);
-Assert::type('resource', $mimeProc);
-$mOut = stream_get_contents($mPipes[1]);
-$mErr = stream_get_contents($mPipes[2]);
-fclose($mPipes[1]);
-fclose($mPipes[2]);
-Assert::same(0, proc_close($mimeProc), (string) $mErr);
-Assert::same('R:403,FB:403', $mOut);
+Assert::same('R:403,FB:403', $runAvSub($mimeSnippet));
 
+// Additional defensive AccessVerifier coverage: null/empty action paths, id<=0 fail-closed, DB paths without './', and malformed/mismatched-ID DB rows
+AccessVerifier::assertActionDownloadResolutionPermitted(false, 'e', '', false, null, 403);
+AccessVerifier::assertActionDownloadResolutionPermitted(false, 'e', '', false, ['id' => 1, 'path' => ''], 403);
 
+$GLOBALS['mock_state']['images'][330] = ['id' => 0, 'path' => './upload/2026/11/bad_id.jpg', 'level' => 0, 'width' => 400, 'height' => 300, 'representative_ext' => null];
+Assert::exception(
+    static fn () => AccessVerifier::verify(RequestParser::parse(['REQUEST_URI' => '/upload/2026/11/bad_id.jpg'], $cfg), $cfg, $GLOBALS['mock_state']['user'], $tmpRoot),
+    HttpException::class,
+    'Access Denied',
+    403
+);
 
+$GLOBALS['mock_state']['images'][331] = ['id' => 331, 'path' => 'upload/2026/11/nodot_prefix.jpg', 'level' => 0, 'width' => 400, 'height' => 300, 'representative_ext' => null];
+$GLOBALS['mock_state']['image_cats'][331] = [1];
+$nodotRes = AccessVerifier::verify(RequestParser::parse(['REQUEST_URI' => '/upload/2026/11/nodot_prefix.jpg'], $cfg), $cfg, $GLOBALS['mock_state']['user'], $tmpRoot);
+Assert::same('./upload/2026/11/nodot_prefix.jpg', $nodotRes->parsedDerivative?->srcRelPath);
 
+$GLOBALS['mock_state']['extra_path_rows'] = [
+    ['id' => 990, 'path' => '', 'level' => 0, 'width' => 400, 'height' => 300],
+    ['id' => 991, 'path' => './upload/2026/11/small_ok.jpg', 'level' => 0, 'width' => 400, 'height' => 300],
+];
+$filteredPathRes = AccessVerifier::verify(RequestParser::parse(['REQUEST_URI' => '/107/upload/2026/11/small_ok.jpg'], $cfg), $cfg, $GLOBALS['mock_state']['user'], $tmpRoot);
+Assert::same(107, (int) $filteredPathRes->elementInfo['id']);
+$GLOBALS['mock_state']['extra_path_rows'] = [];
+
+$GLOBALS['mock_state']['extra_like_rows'] = [
+    ['id' => 992, 'path' => './upload/2026/11/vid', 'level' => 0, 'representative_ext' => 'jpg'],
+    ['id' => 993, 'path' => './upload/2026/11/vid.png', 'level' => 0, 'representative_ext' => null],
+];
+$filteredRepRes = AccessVerifier::verify(RequestParser::parse(['REQUEST_URI' => '/upload/2026/11/pwg_representative/vid.jpg'], $cfg), $cfg, $GLOBALS['mock_state']['user'], $tmpRoot);
+Assert::same(103, (int) $filteredRepRes->elementInfo['id']);
+$GLOBALS['mock_state']['extra_like_rows'] = [
+    ['id' => 994, 'path' => './upload/2026/11/vid_nodot', 'level' => 0, 'representative_ext' => 'jpg'],
+];
+$filteredScrubRes = AccessVerifier::verify(RequestParser::parse(['REQUEST_URI' => '/upload/2026/11/pwg_representative/vid-th_5.jpg'], $cfg), $cfg, $GLOBALS['mock_state']['user'], $tmpRoot);
+Assert::same(103, (int) $filteredScrubRes->elementInfo['id']);
+$GLOBALS['mock_state']['extra_like_rows'] = [];
+
+Assert::exception(
+    static fn () => AccessVerifier::verify(RequestParser::parse(['REQUEST_URI' => '/999/upload/2026/11/pwg_representative/vid-th_5.jpg'], $cfg), $cfg, $GLOBALS['mock_state']['user'], $tmpRoot),
+    HttpException::class,
+    'Access Denied',
+    403
+);
+
+$GLOBALS['mock_state']['extra_format_rows'] = [
+    ['id' => 995, 'path' => './upload/2026/11/small_ok.jpg', 'level' => 0, 'matched_format_ext' => ''],
+];
+$GLOBALS['mock_state']['user']['enabled_high'] = 'true';
+$filteredFmtRes = AccessVerifier::verify(RequestParser::parse(['REQUEST_URI' => '/upload/2026/11/pwg_format/small_ok.dng'], $cfg), $cfg, $GLOBALS['mock_state']['user'], $tmpRoot);
+Assert::same(107, (int) $filteredFmtRes->elementInfo['id']);
+$GLOBALS['mock_state']['extra_format_rows'] = [];
+
+Assert::exception(
+    static fn () => AccessVerifier::verify(RequestParser::parse(['REQUEST_URI' => '/999/upload/2026/11/pwg_format/small_ok.dng'], $cfg), $cfg, $GLOBALS['mock_state']['user'], $tmpRoot),
+    HttpException::class,
+    'Access Denied',
+    403
+);
+$GLOBALS['mock_state']['user']['enabled_high'] = 'false';
+
+// Minimal-environment subprocess without Piwigo functions_picture/DerivativeParams/PSHARE_KEYS_TABLE exercises pure-PHP fallbacks
+$minimalEnvSnippet = 'require ' . var_export($autoloadReal, true) . '; '
+    . 'define("IMAGES_TABLE", "piwigo_images"); define("IMAGE_CATEGORY_TABLE", "piwigo_image_category"); define("IMAGE_FORMAT_TABLE", "piwigo_image_format"); define("ACCESS_GUEST", 1); '
+    . 'define("IMG_SQUARE", "square"); define("IMG_THUMB", "thumb"); define("IMG_XXSMALL", "2small"); define("IMG_XSMALL", "xsmall"); define("IMG_SMALL", "small"); define("IMG_MEDIUM", "medium"); '
+    . 'function is_admin(): bool { return false; } function is_a_guest(): bool { return false; } function is_autorize_status(int $l): bool { return true; } '
+    . 'function get_sql_condition_FandF(array $f, ?string $p = null): string { return ""; } '
+    . 'function pwg_query(string $q): array { '
+    . '  if (str_contains($q, "INNER JOIN")) { return [["id" => 10, "path" => "./upload/2026/a.jpg", "level" => 0, "matched_format_ext" => "dng"]]; } '
+    . '  if (str_contains($q, "FROM `piwigo_images`")) { return [["id" => 11, "path" => "./upload/2026/v.mp4", "level" => 0, "representative_ext" => "jpg"]]; } '
+    . '  return [["1" => 1]]; '
+    . '} '
+    . 'function pwg_db_fetch_assoc(array &$r): array|false { return array_shift($r) ?? false; } '
+    . '$out = []; '
+    . 'try { PiwigoPrivacy\AccessVerifier::assertActionDownloadResolutionPermitted(false, "e", "", false, ["id" => 1, "path" => "./upload/2026/a.tif"], 403); } catch (PiwigoPrivacy\HttpException $e) { $out[] = "TIF:" . $e->statusCode; } '
+    . 'PiwigoPrivacy\AccessVerifier::assertActionDownloadResolutionPermitted(false, "e", "", false, ["id" => 2, "path" => "./upload/2026/a.jpg"], 403); $out[] = "JPG:OK"; '
+    . '$pNonHd = new PiwigoPrivacy\AuthenticatedPrincipal(5, false, false, true, 4, false, "", "NOT IN", "", true); '
+    . '$cfg = PiwigoPrivacy\Config::fromPiwigoConf(["enable_formats" => true, "file_ext" => ["jpg", "mp4", "dng"], "format_ext" => ["dng"]]); '
+    . '$out[] = PiwigoPrivacy\AccessVerifier::buildActionStrippedDerivative($pNonHd, "e", "2026", ["id" => 2, "path" => "./upload/2026/a.jpg"], "./upload/2026/a.jpg", "./", $cfg) === null ? "STRIP:NULL" : "STRIP:SET"; '
+    . '$fmt = PiwigoPrivacy\AccessVerifier::verify(PiwigoPrivacy\RequestParser::parse(["REQUEST_URI" => "/upload/2026/pwg_format/a.dng"], $cfg), $cfg, ["id" => 5, "level" => 4, "enabled_high" => "true", "forbidden_categories" => ""], "./"); '
+    . '$out[] = "FMT:" . $fmt->serveRelPath; '
+    . '$rep = PiwigoPrivacy\AccessVerifier::verify(PiwigoPrivacy\RequestParser::parse(["REQUEST_URI" => "/upload/2026/pwg_representative/v.jpg"], $cfg), $cfg, ["id" => 5, "level" => 4, "enabled_high" => "false", "forbidden_categories" => ""], "./"); '
+    . '$out[] = "REP:" . $rep->serveRelPath; '
+    . 'try { PiwigoPrivacy\AccessVerifier::verify(PiwigoPrivacy\RequestParser::parse(["REQUEST_URI" => "/upload/2026/pwg_representative/missing.jpg?pshare=" . str_repeat("A", 30)], $cfg), $cfg, $pNonHd, "./"); } catch (PiwigoPrivacy\HttpException $e) { $out[] = "PSHARE:" . $e->statusCode; } '
+    . 'echo implode(",", $out);';
+Assert::same('TIF:403,JPG:OK,STRIP:NULL,FMT:./upload/2026/pwg_format/a.dng,REP:./upload/2026/pwg_representative/v.jpg,PSHARE:403', $runAvSub($minimalEnvSnippet));
 

@@ -430,4 +430,16 @@ Assert::same(0, $dieRc, (string) $dieStderr);
 Assert::same('', $dieStderr);
 Assert::same('Internal Server Error', $dieStdout);
 
-
+// 10. Debug denial logging with missing REQUEST_URI logs uri=-
+$GLOBALS['fc_state']['logs'] = [];
+$rNoUri = new FakeResponse();
+FrontController::handle(
+    ['REQUEST_METHOD' => 'POST'],
+    $nginxCfg,
+    $user,
+    $root . '/',
+    $rNoUri->createResponder(),
+    '/'
+);
+Assert::same(405, $rNoUri->status);
+Assert::contains('uri=-', $GLOBALS['fc_state']['logs'][0]['msg']);

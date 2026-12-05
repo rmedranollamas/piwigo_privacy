@@ -70,9 +70,11 @@ $conf = [
     'file_ext' => ['jpg', 'png', 'webp'],
     'gallery_locked' => !empty($_ENV['MOCK_GALLERY_LOCKED']),
 ];
-$user = !empty($_ENV['MOCK_COOKIE_USER'])
-    ? ['id' => 5, 'level' => 4, 'enabled_high' => 'true']
-    : ['id' => 2, 'level' => 0, 'enabled_high' => 'false'];
+$user = !empty($_ENV['MOCK_NON_ARRAY_USER'])
+    ? null
+    : (!empty($_ENV['MOCK_COOKIE_USER'])
+        ? ['id' => 5, 'level' => 4, 'enabled_high' => 'true']
+        : ['id' => 2, 'level' => 0, 'enabled_high' => 'false']);
 
 $pwg_event_handlers = [];
 function add_event_handler(string $e, callable|string $fn, int $p = 50): void {
@@ -103,10 +105,13 @@ if (!empty($_ENV['MOCK_PLUGIN_INACTIVE'])) {
 
 function check_status(int $lvl): void {}
 function is_autorize_status(int $lvl): bool { return true; }
-function is_admin(): bool { return ($GLOBALS['user']['id'] ?? 2) === 1; }
-function is_a_guest(): bool { return ($GLOBALS['user']['id'] ?? 2) === 2; }
+function is_admin(): bool { return (is_array($GLOBALS['user']) ? ($GLOBALS['user']['id'] ?? 2) : 2) === 1; }
+function is_a_guest(): bool { return (is_array($GLOBALS['user']) ? ($GLOBALS['user']['id'] ?? 2) : 2) === 2; }
 function get_boolean(mixed $v): bool { return $v === true || $v === 'true'; }
 function get_absolute_root_url(bool $s = true): string {
+    if (!empty($_ENV['MOCK_ROOT_URL_NO_PATH'])) {
+        return 'https://gallery.example.com';
+    }
     if (!empty($_ENV['MOCK_SUBPATH_ROOT'])) {
         return 'https://gallery.example.com/piwigo/';
     }
@@ -122,7 +127,7 @@ function auth_key_login(string $h, bool $b = false): bool {
         $GLOBALS['user']['id'] = 1;
         return true;
     }
-    if ($h === 'pkid-20261116-useruser123456789012:usersecret') {
+    if ($h === 'pkid-20261116-useruser123456789012:usersecret' || $h === 'notifkey1234567890abcdef123456') {
         $GLOBALS['user']['id'] = 5;
         return true;
     }
@@ -203,6 +208,7 @@ register_shutdown_function(static function () use ($tmpPiwigo, $symlinkedPluginT
     @unlink($tmpPiwigo . '/plugins/piwigo_privacy/get.php');
     @unlink($tmpPiwigo . '/plugins/piwigo_privacy/main.inc.php');
     @unlink($tmpPiwigo . '/plugins/piwigo_privacy/scrub_wrapper.php');
+    @unlink($tmpPiwigo . '/plugins/piwigo_privacy/auth_wrapper.php');
     @rmdir($tmpPiwigo . '/plugins/piwigo_privacy');
     @rmdir($tmpPiwigo . '/plugins');
     @unlink($tmpPiwigo . '/upload/2026/11/sample.jpg');
@@ -415,3 +421,29 @@ Assert::same(0, $resScrub['code'], $resScrub['stderr']);
 Assert::same('', $resScrub['stderr']);
 Assert::same('', $resScrub['stdout']);
 
+// 11. Stateless ?auth= notification key authenticates via gatekeeper user_init before gallery_locked and serves level-4 photo.
+file_put_contents($tmpPiwigo . '/plugins/piwigo_privacy/auth_wrapper.php', <<<'PHP'
+<?php
+$_GET['auth'] = 'notifkey1234567890abcdef123456';
+require __DIR__ . '/get.php';
+PHP);
+$resStatelessAuth = $runGet([
+    'REQUEST_URI' => '/upload/2026/11/level4.jpg?auth=notifkey1234567890abcdef123456',
+    'SCRIPT_NAME' => '/plugins/piwigo_privacy/get.php',
+    'SCRIPT_FILENAME' => $scriptFilename,
+], $tmpPiwigo . '/plugins/piwigo_privacy', 'auth_wrapper.php');
+Assert::same(0, $resStatelessAuth['code'], $resStatelessAuth['stderr']);
+Assert::same('', $resStatelessAuth['stderr']);
+Assert::same('', $resStatelessAuth['stdout']);
+
+// 12. Non-array $user from common.inc.php normalizes to [] and get_absolute_root_url() without path falls back cleanly to '/'.
+$resNullUser = $runGet([
+    'REQUEST_URI' => '/upload/2026/11/level4.jpg',
+    'SCRIPT_NAME' => '/plugins/piwigo_privacy/get.php',
+    'SCRIPT_FILENAME' => $scriptFilename,
+    'MOCK_NON_ARRAY_USER' => '1',
+    'MOCK_ROOT_URL_NO_PATH' => '1',
+]);
+Assert::same(0, $resNullUser['code'], $resNullUser['stderr']);
+Assert::same('', $resNullUser['stderr']);
+Assert::same('Access Denied', $resNullUser['stdout']);

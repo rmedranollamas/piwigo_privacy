@@ -83,7 +83,7 @@ function is_admin(): bool { return ($GLOBALS['user']['id'] ?? 2) === 1; }
 function is_a_guest(): bool { return ($GLOBALS['user']['id'] ?? 2) === 2; }
 function is_autorize_status(int $lvl): bool { return true; }
 function get_root_url(): string { return '/piwigo/'; }
-function get_absolute_root_url(bool $s = true): string { return 'https://gallery.example.com/piwigo/'; }
+function get_absolute_root_url(bool $s = true): string { return is_string($GLOBALS['abs_root_override'] ?? null) ? $GLOBALS['abs_root_override'] : 'https://gallery.example.com/piwigo/'; }
 function build_user(int $uid, bool $useCache = true): array
 {
     $GLOBALS['build_user_calls'][] = [$uid, $useCache];
@@ -99,7 +99,13 @@ function remove_event_handler(string $event, callable|string $func, int $priorit
     $GLOBALS['removed_handlers'][] = [$event, $func];
     return true;
 }
-function url_is_remote(string $u): bool { return str_starts_with($u, 'http://') || str_starts_with($u, 'https://'); }
+function url_is_remote(string $u): bool
+{
+    if (!empty($GLOBALS['throw_url_is_remote'])) {
+        throw new \RuntimeException('simulated internal failure');
+    }
+    return str_starts_with($u, 'http://') || str_starts_with($u, 'https://');
+}
 function get_src_image_url_protection_handler(string $u, mixed $i): string { return $u; }
 function get_element_url_protection_handler(string $u, mixed $i): string { return $u; }
 
@@ -544,20 +550,114 @@ unset($_GET['part']);
 
 // SEC-035: Subprocess verifying user_init neutralizes action.php session_cache_limiter('public') on ACTION.PHP before gallery_locked!
 $mainIncReal = realpath(__DIR__ . '/../main.inc.php');
+$runAdmSub = static function (string $snippet): string {
+    $script = tempnam(sys_get_temp_dir(), 'pwg_adm_sub_');
+    Assert::type('string', $script);
+    file_put_contents($script, "<?php\n" . $snippet);
+    try {
+        $cmd = [PHP_BINARY];
+        $covOut = getenv('PWG_COV_OUT_DIR');
+        $covPrepend = getenv('PWG_COV_PREPEND');
+        if (is_string($covOut) && $covOut !== '' && is_string($covPrepend) && is_file($covPrepend)) {
+            $cmd[] = '-d';
+            $cmd[] = 'pcov.enabled=1';
+            $cmd[] = '-d';
+            $cmd[] = 'pcov.directory=' . realpath(__DIR__ . '/..');
+            $cmd[] = '-d';
+            $cmd[] = 'auto_prepend_file=' . $covPrepend;
+        }
+        $cmd[] = $script;
+        $proc = proc_open($cmd, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, null, $_ENV);
+        Assert::type('resource', $proc);
+        $out = (string) stream_get_contents($pipes[1]);
+        $err = (string) stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        Assert::same(0, proc_close($proc), $err);
+        return $out;
+    } finally {
+        @unlink($script);
+    }
+};
+
 $sec035Snippet = 'define("PHPWG_ROOT_PATH","./"); define("EVENT_HANDLER_PRIORITY_NEUTRAL",50); '
     . 'session_cache_limiter("public"); '
     . '$_SERVER["SCRIPT_NAME"] = "/piwigo/ACTION.PHP"; '
     . 'function add_event_handler($e,$f,$p=50){} function is_admin(){return true;} '
     . 'require ' . var_export($mainIncReal, true) . '; '
     . 'pwg_privacy_on_user_init(); '
+    . 'pwg_privacy_on_init(); '
     . 'echo "LIM=" . session_cache_limiter();';
-$sec035Proc = proc_open([PHP_BINARY, '-r', $sec035Snippet], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $sPipes);
-Assert::type('resource', $sec035Proc);
-$sOut = stream_get_contents($sPipes[1]);
-$sErr = stream_get_contents($sPipes[2]);
-fclose($sPipes[1]);
-fclose($sPipes[2]);
-Assert::same(0, proc_close($sec035Proc), (string) $sErr);
-Assert::same('LIM=', $sOut);
+Assert::same('LIM=', $runAdmSub($sec035Snippet));
 
+// Direct access to main.inc.php without PHPWG_ROOT_PATH fails closed immediately
+Assert::same('Hacking attempt!', $runAdmSub('require ' . var_export($mainIncReal, true) . ';'));
 
+// pwg_privacy_on_section_init recognizes /download/f12 URI path even when $tokens[2] !== 'download'
+$GLOBALS['page'] = ['section' => 'categories'];
+$GLOBALS['tokens'] = ['pshare', str_repeat('ShareKey99', 3)];
+$_SERVER['REQUEST_URI'] = '/piwigo/pshare/' . str_repeat('ShareKey99', 3) . '/download/f12';
+@session_start();
+pwg_privacy_on_section_init();
+Assert::notSame(PHP_SESSION_ACTIVE, session_status());
+
+// pwg_privacy_on_end_picture ignores non-object $template cleanly
+$savedTpl = $GLOBALS['template'];
+$GLOBALS['template'] = null;
+pwg_privacy_on_end_picture();
+$GLOBALS['template'] = $savedTpl;
+
+// pwg_privacy_harden_action_download: HD admin part=f format download, HEAD method, download filename fallback, no-path root URL, partial element_info, and Throwable 500
+mkdir($root . '/upload/2026/pwg_format', 0755, true);
+$fmtFile = $root . '/upload/2026/pwg_format/vector.dng';
+file_put_contents($fmtFile, 'DNG_RAW_BYTES');
+
+$GLOBALS['conf']['piwigo_privacy_mode'] = 'php';
+unset($GLOBALS['conf']['piwigo_privacy_base_path']);
+pwg_privacy_get_config(true);
+
+$GLOBALS['user'] = ['id' => 1, 'level' => 8, 'enabled_high' => 'true', 'forbidden_categories' => ''];
+$GLOBALS['abs_root_override'] = 'https://gallery.example.com';
+$file = $fmtFile;
+$element_info = ['id' => 12, 'path' => './upload/2026/vector.svg', 'level' => 0];
+$_GET['part'] = 'f';
+$_GET['download'] = '1';
+$_SERVER['REQUEST_METHOD'] = 'GET';
+ob_start();
+pwg_privacy_harden_action_download();
+Assert::same('DNG_RAW_BYTES', ob_get_clean());
+
+$_SERVER['REQUEST_METHOD'] = 'HEAD';
+ob_start();
+pwg_privacy_harden_action_download();
+Assert::same('', ob_get_clean());
+unset($_GET['part'], $_GET['download'], $_SERVER['REQUEST_METHOD']);
+
+// Non-admin with partial $element_info (no 'level'/'id') accesses allowed vector.svg cleanly
+$GLOBALS['user'] = ['id' => 5, 'level' => 0, 'enabled_high' => 'false', 'forbidden_categories' => ''];
+$GLOBALS['page'] = ['user_use_cache' => true];
+$file = $root . '/upload/2026/vector.svg';
+$element_info = ['path' => './upload/2026/vector.svg'];
+ob_start();
+pwg_privacy_harden_action_download();
+Assert::same('<svg xmlns="http://www.w3.org/2000/svg"/>', ob_get_clean());
+
+// Unexpected Throwable inside pwg_privacy_harden_action_download returns safe 500 without leaking exception detail
+$GLOBALS['throw_url_is_remote'] = true;
+ob_start();
+pwg_privacy_harden_action_download();
+Assert::same('Internal Server Error', ob_get_clean());
+$GLOBALS['throw_url_is_remote'] = false;
+unset($GLOBALS['abs_root_override']);
+
+// pwg_privacy_resolve_action_rel_path fails closed when upload dir is an external symlink outside rootPath
+$symBaseRoot = create_test_temp_dir('pwg_adm_symbase_');
+$symTargetUp = create_test_temp_dir('pwg_adm_symup_');
+file_put_contents($symTargetUp . '/in_sym.jpg', 'SYM');
+symlink($symTargetUp, $symBaseRoot . '/upload');
+Assert::exception(
+    static fn () => pwg_privacy_resolve_action_rel_path($symTargetUp . '/in_sym.jpg', $symBaseRoot . '/', pwg_privacy_get_config()),
+    HttpException::class,
+    'Access Denied',
+    403
+);

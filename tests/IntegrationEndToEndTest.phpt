@@ -372,6 +372,37 @@ Assert::contains('X-Accel-Redirect: /_pwg_priv/upload/2026/11/16/pwg_format/secr
 // 6. ISM-5.2, SEC-001, SEC-002: pwg_privacy_harden_action_download() enforces enabled_high, cold-cache fail-closed,
 // and symlink containment exit WITHOUT falling through to core action.php ("LEAKED" must NEVER appear).
 $mainIncPath = realpath(__DIR__ . '/../main.inc.php');
+$runE2eSub = static function (string $snippet): string {
+    $script = tempnam(sys_get_temp_dir(), 'pwg_e2e_sub_');
+    Assert::type('string', $script);
+    file_put_contents($script, "<?php\n" . $snippet);
+    try {
+        $cmd = [PHP_BINARY];
+        $covOut = getenv('PWG_COV_OUT_DIR');
+        $covPrepend = getenv('PWG_COV_PREPEND');
+        if (is_string($covOut) && $covOut !== '' && is_string($covPrepend) && is_file($covPrepend)) {
+            $cmd[] = '-d';
+            $cmd[] = 'pcov.enabled=1';
+            $cmd[] = '-d';
+            $cmd[] = 'pcov.directory=' . realpath(__DIR__ . '/..');
+            $cmd[] = '-d';
+            $cmd[] = 'auto_prepend_file=' . $covPrepend;
+        }
+        $cmd[] = $script;
+        $proc = proc_open($cmd, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, null, $_ENV);
+        Assert::type('resource', $proc);
+        $out = (string) stream_get_contents($pipes[1]);
+        $err = (string) stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        $rc = proc_close($proc);
+        Assert::same(0, $rc, $err);
+        return $out;
+    } finally {
+        @unlink($script);
+    }
+};
+
 foreach (['f', 'r'] as $part) {
     $snippet = 'define("PHPWG_ROOT_PATH","./"); define("EVENT_HANDLER_PRIORITY_NEUTRAL",50); define("IMG_XXLARGE","xxlarge"); '
         . '$conf=["piwigo_privacy_redirect_header"=>"X-Accel-Redirect"]; '
@@ -387,15 +418,7 @@ foreach (['f', 'r'] as $part) {
         . '$_GET["part"]=' . var_export($part, true) . '; '
         . '$file=' . var_export($part === 'f' ? './upload/2026/pwg_format/scan.dng' : './upload/2026/pwg_representative/scan.png', true) . '; '
         . 'pwg_privacy_harden_action_download(); echo "LEAKED";';
-    $proc = proc_open([PHP_BINARY, '-r', $snippet], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
-    Assert::type('resource', $proc);
-    $out = stream_get_contents($pipes[1]);
-    $err = stream_get_contents($pipes[2]);
-    fclose($pipes[1]);
-    fclose($pipes[2]);
-    $rc = proc_close($proc);
-    Assert::same(0, $rc, $err);
-    Assert::same('Forbidden', $out);
+    Assert::same('Forbidden', $runE2eSub($snippet));
 }
 
 // SEC-002 subprocess (no PWG_PRIVACY_TESTING): escaping symlink exits immediately with 403 Forbidden (never core @readfile fallback).
@@ -413,13 +436,7 @@ $symSnippet = 'define("PHPWG_ROOT_PATH",' . var_export($root . '/', true) . '); 
     . '$_GET["part"]="e"; '
     . '$file=' . var_export($escapeLink, true) . '; '
     . 'pwg_privacy_harden_action_download(); echo "LEAKED";';
-$symProc = proc_open([PHP_BINARY, '-r', $symSnippet], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $symPipes);
-Assert::type('resource', $symProc);
-$symOut = stream_get_contents($symPipes[1]);
-$symErr = stream_get_contents($symPipes[2]);
-fclose($symPipes[1]);
-fclose($symPipes[2]);
-$symRc = proc_close($symProc);
+$symOut = $runE2eSub($symSnippet);
 @unlink($outsideFile);
-Assert::same(0, $symRc, (string) $symErr);
 Assert::same('Forbidden', $symOut);
+
