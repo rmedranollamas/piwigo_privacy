@@ -11,7 +11,7 @@ namespace PiwigoPrivacy;
 final class RequestParser
 {
     public const PSHARE_KEY_REGEX = '/^[a-zA-Z0-9]{30}$/';
-    private const AUTH_KEY_REGEX = '/^[a-zA-Z0-9:_-]{16,128}$/';
+    public const AUTH_KEY_REGEX = '/^[a-zA-Z0-9]{30}$/';
 
     /**
      * @param array<mixed> $server
@@ -60,8 +60,8 @@ final class RequestParser
         $ajaxload = false;
         $cacheBusterValue = null;
         $pshareKey = null;
-        $authKey = null;
-        self::extractQueryFlags($queryParams, $ajaxload, $cacheBusterValue, $pshareKey, $authKey);
+        $authKey = self::extractTopLevelAuthKey($rawQuery);
+        self::extractQueryFlags($queryParams, $ajaxload, $cacheBusterValue, $pshareKey);
 
         $imgId = null;
         $derivDirClean = trim($config->derivativeDir, '/') . '/';
@@ -80,43 +80,52 @@ final class RequestParser
 
             $fileParam = PathAndUrlPolicy::stripRelativePrefixes($queryParams['file'], false);
 
-            if (preg_match('#^i(?:\.php)?(?:\?|/)(.*)$#s', $fileParam, $iMatch) === 1) {
-                $inner = $iMatch[1];
-                $sepPos = strcspn($inner, '?&');
-                if ($sepPos < strlen($inner)) {
-                    $innerQuery = substr($inner, $sepPos + 1);
-                    $inner = substr($inner, 0, $sepPos);
-                    if ($innerQuery !== '') {
-                        self::extractQueryFlags(
-                            self::parseRawQuery($innerQuery),
-                            $ajaxload,
-                            $cacheBusterValue,
-                            $pshareKey,
-                            $authKey
-                        );
+            if (preg_match('#^(i(?:\.php)?)(\?|/)(.*)$#s', $fileParam, $iMatch) === 1) {
+                $delim = $iMatch[2];
+                $inner = $iMatch[3];
+                if ($delim === '?') {
+                    $offset = 0;
+                    while (($ampPos = strpos($inner, '&', $offset)) !== false) {
+                        $tail = substr($inner, $ampPos + 1);
+                        if ($tail !== '') {
+                            $tailParams = self::parseRawQuery($tail);
+                            if (self::isRecognizedInnerQuery($tailParams)) {
+                                $inner = substr($inner, 0, $ampPos);
+                                self::extractQueryFlags($tailParams, $ajaxload, $cacheBusterValue, $pshareKey);
+                                break;
+                            }
+                        }
+                        $offset = $ampPos + 1;
                     }
                 }
-                $decodedInner = PathAndUrlPolicy::stripRelativePrefixes(rawurldecode($inner), false);
+                $qInnerPos = strrpos($inner, '?');
+                if ($qInnerPos !== false) {
+                    $tail = substr($inner, $qInnerPos + 1);
+                    if ($tail !== '') {
+                        $tailParams = self::parseRawQuery($tail);
+                        if (self::isRecognizedInnerQuery($tailParams)) {
+                            $inner = substr($inner, 0, $qInnerPos);
+                            self::extractQueryFlags($tailParams, $ajaxload, $cacheBusterValue, $pshareKey);
+                        }
+                    }
+                }
+                $decodedInner = PathAndUrlPolicy::stripRelativePrefixes($inner, false);
                 $candidatePath = $derivDirClean . $decodedInner;
                 $isDerivative = true;
             } else {
-                $qInnerPos = strpos($fileParam, '?');
+                $filePathPart = $fileParam;
+                $qInnerPos = strrpos($fileParam, '?');
                 if ($qInnerPos !== false) {
-                    $filePathPart = substr($fileParam, 0, $qInnerPos);
                     $innerQuery = substr($fileParam, $qInnerPos + 1);
                     if ($innerQuery !== '') {
-                        self::extractQueryFlags(
-                            self::parseRawQuery($innerQuery),
-                            $ajaxload,
-                            $cacheBusterValue,
-                            $pshareKey,
-                            $authKey
-                        );
+                        $innerParams = self::parseRawQuery($innerQuery);
+                        if (self::isRecognizedInnerQuery($innerParams)) {
+                            $filePathPart = substr($fileParam, 0, $qInnerPos);
+                            self::extractQueryFlags($innerParams, $ajaxload, $cacheBusterValue, $pshareKey);
+                        }
                     }
-                } else {
-                    $filePathPart = $fileParam;
                 }
-                $candidatePath = rawurldecode($filePathPart);
+                $candidatePath = $filePathPart;
                 $collapsed = self::collapseSlashes(PathAndUrlPolicy::stripRelativePrefixes($candidatePath, false));
                 $isDerivative = str_starts_with($collapsed, $derivDirClean);
             }
@@ -252,20 +261,20 @@ final class RequestParser
             if (!in_array($innerRoot, $config->getAllowedMediaRoots(true), true)) {
                 throw new HttpException(400, 'Derivative source root is not allowed');
             }
+            $innerMatchedPrefix = self::matchLongestPrefix($insideDeriv, $config->getDirectMediaPrefixes());
+            $innerTail = $innerMatchedPrefix !== null
+                ? substr($insideDeriv, strlen($innerMatchedPrefix))
+                : $insideDeriv;
+            self::assertNoHiddenSegments($innerTail);
         } else {
-            $allowedPrefixMatch = false;
-            foreach ($config->getDirectMediaPrefixes() as $prefix) {
-                if (str_starts_with($joined, $prefix)) {
-                    $allowedPrefixMatch = true;
-                    break;
-                }
-            }
-            if (!$allowedPrefixMatch) {
+            $matchedPrefix = self::matchLongestPrefix($joined, $config->getDirectMediaPrefixes());
+            if ($matchedPrefix === null) {
                 throw new HttpException(400, 'Media root is not allowed');
             }
             if (str_starts_with($joined . '/', $config->dataLocation) && !self::isUploadInsideDataLocation($config)) {
                 throw new HttpException(400, 'Media root is not allowed');
             }
+            self::assertNoHiddenSegments(substr($joined, strlen($matchedPrefix)));
         }
 
         return './' . $joined;
@@ -281,10 +290,13 @@ final class RequestParser
         }
 
         $scriptName = isset($server['SCRIPT_NAME']) && is_string($server['SCRIPT_NAME'])
-            ? $server['SCRIPT_NAME']
+            ? self::collapseSlashes($server['SCRIPT_NAME'])
             : '';
 
-        if ($scriptName !== '' && preg_match('#^(.*?)/plugins/[^/]+/get\.php$#', $scriptName, $m) === 1) {
+        if ($scriptName !== ''
+            && (preg_match('#^(.*?)/plugins/[^/]+/get\.php$#i', $scriptName, $m) === 1
+                || preg_match('#^(.*?)/(?:admin|action|index|picture|i|ws)\.php$#i', $scriptName, $m) === 1)
+        ) {
             $trimmed = trim($m[1], '/');
             return $trimmed === '' ? '/' : '/' . $trimmed . '/';
         }
@@ -361,6 +373,50 @@ final class RequestParser
     }
 
     /**
+     * Extracts ?auth= strictly from raw top-level query pairs (never &amp;auth= or inner file=),
+     * matching Authenticator's $_GET['auth'] visibility and strict 30-char notification-key format.
+     */
+    private static function extractTopLevelAuthKey(string $rawQuery): ?string
+    {
+        if ($rawQuery === '') {
+            return null;
+        }
+
+        $found = null;
+        foreach (explode('&', $rawQuery) as $pair) {
+            if ($pair === '') {
+                continue;
+            }
+            $eqPos = strpos($pair, '=');
+            if ($eqPos === false) {
+                continue;
+            }
+            if (rawurldecode(substr($pair, 0, $eqPos)) === 'auth') {
+                $val = rawurldecode(substr($pair, $eqPos + 1));
+                $found = preg_match(self::AUTH_KEY_REGEX, $val) === 1 ? $val : null;
+            }
+        }
+
+        return $found;
+    }
+
+    /**
+     * @param array<string, string> $params
+     */
+    private static function isRecognizedInnerQuery(array $params): bool
+    {
+        if ($params === []) {
+            return false;
+        }
+        foreach (array_keys($params) as $key) {
+            if (!in_array($key, ['b', 'ajaxload', 'pshare', 'auth'], true)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
      * @param array<string, string> $params
      */
     private static function extractQueryFlags(
@@ -368,7 +424,6 @@ final class RequestParser
         bool &$ajaxload,
         ?string &$cacheBusterValue,
         ?string &$pshareKey,
-        ?string &$authKey,
     ): void {
         if (isset($params['ajaxload']) && $params['ajaxload'] === 'true') {
             $ajaxload = true;
@@ -383,11 +438,33 @@ final class RequestParser
         ) {
             $pshareKey = $params['pshare'];
         }
-        if ($authKey === null
-            && isset($params['auth'])
-            && preg_match(self::AUTH_KEY_REGEX, $params['auth']) === 1
-        ) {
-            $authKey = $params['auth'];
+    }
+
+    /**
+     * @param string[] $prefixes
+     */
+    private static function matchLongestPrefix(string $path, array $prefixes): ?string
+    {
+        $matched = null;
+        foreach ($prefixes as $prefix) {
+            if (str_starts_with($path, $prefix)
+                && ($matched === null || strlen($prefix) > strlen($matched))
+            ) {
+                $matched = $prefix;
+            }
+        }
+        return $matched;
+    }
+
+    /**
+     * @throws HttpException
+     */
+    private static function assertNoHiddenSegments(string $relSubpath): void
+    {
+        foreach (explode('/', $relSubpath) as $seg) {
+            if ($seg !== '' && str_starts_with($seg, '.')) {
+                throw new HttpException(400, 'Hidden dot-segment rejected');
+            }
         }
     }
 

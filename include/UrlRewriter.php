@@ -16,7 +16,7 @@ final class UrlRewriter
         string $rootUrl,
         string $absoluteRootUrl = '',
     ): string {
-        if (!$config->rewriteUrls || $url === '' || str_contains($url, 'action.php')) {
+        if (!$config->rewriteUrls || $url === '' || self::isActionEndpointUrl($url)) {
             return $url;
         }
 
@@ -31,35 +31,40 @@ final class UrlRewriter
             return $url;
         }
 
-        return PathAndUrlPolicy::withPreservedFragment(
-            $url,
-            static function (string $coreUrl) use ($intId, $config, $rootUrl, $absoluteRootUrl): string {
-                if (preg_match('#(?:^|/)plugins/[^/]+/get\.php\?#', $coreUrl) === 1) {
-                    return $coreUrl;
-                }
-
-                [$prefixRoot, $rel] = PathAndUrlPolicy::splitGalleryUrl($coreUrl, $rootUrl, $absoluteRootUrl);
-                if ($prefixRoot === null) {
-                    return $coreUrl;
-                }
-
-                if (RequestParser::isLegacyPrefixedPath($rel, $config)) {
-                    return $coreUrl;
-                }
-
-                if (str_starts_with($rel, '../') && $config->uploadDir !== null && str_starts_with($config->uploadDir, '../')) {
-                    $rel = substr($rel, 3);
-                }
-
-                if ($config->mode === Config::MODE_NGINX) {
-                    return $prefixRoot . $intId . '/' . $rel;
-                }
-
-                return $prefixRoot
-                    . 'plugins/' . $config->pluginDirName . '/get.php?img_id=' . $intId
-                    . '&file=' . rawurlencode($rel);
+        $rewriteCore = static function (string $coreUrl) use ($intId, $config, $rootUrl, $absoluteRootUrl): string {
+            if (preg_match('#(?:^|/)plugins/[^/]+/get\.php\?#', $coreUrl) === 1) {
+                return $coreUrl;
             }
-        );
+
+            [$prefixRoot, $rel] = PathAndUrlPolicy::splitGalleryUrl($coreUrl, $rootUrl, $absoluteRootUrl);
+            if ($prefixRoot === null) {
+                return $coreUrl;
+            }
+
+            if (RequestParser::isLegacyPrefixedPath($rel, $config)) {
+                return $coreUrl;
+            }
+
+            if (str_starts_with($rel, '../') && $config->uploadDir !== null && str_starts_with($config->uploadDir, '../')) {
+                $rel = substr($rel, 3);
+            }
+
+            if ($config->mode === Config::MODE_NGINX) {
+                return $prefixRoot . $intId . '/' . $rel;
+            }
+
+            return $prefixRoot
+                . 'plugins/' . rawurlencode($config->pluginDirName) . '/get.php?img_id=' . $intId
+                . '&file=' . rawurlencode(self::decodeUrlPathForFileParam($rel));
+        };
+
+        if (self::hasUnencodedFilenameHash($url)) {
+            $encodedHashUrl = str_replace('#', '%23', $url);
+            $rewritten = $rewriteCore($encodedHashUrl);
+            return $rewritten === $encodedHashUrl ? $url : $rewritten;
+        }
+
+        return PathAndUrlPolicy::withPreservedFragment($url, $rewriteCore);
     }
 
     public static function isExternalUrl(string $url, string $rootUrl, string $absoluteRootUrl = ''): bool
@@ -92,11 +97,11 @@ final class UrlRewriter
     }
 
     /**
-     * Appends a stateless Piwigo ?auth= token (e.g. notification email media links).
+     * Appends a stateless Piwigo ?auth= notification token (strictly 30-char alphanumeric; never API keys).
      */
     public static function appendAuthToken(string $url, string $authKey): string
     {
-        if ($url === '' || preg_match('/^[a-zA-Z0-9:_-]{16,128}$/', $authKey) !== 1) {
+        if ($url === '' || preg_match(RequestParser::AUTH_KEY_REGEX, $authKey) !== 1) {
             return $url;
         }
 
@@ -132,7 +137,7 @@ final class UrlRewriter
             $url = self::modifyUrl($url, $id, $config, $rootUrl, $absoluteRootUrl);
         }
 
-        if (str_contains($url, 'action.php') || self::isExternalUrl($url, $rootUrl, $absoluteRootUrl)) {
+        if (self::isActionEndpointUrl($url) || self::isExternalUrl($url, $rootUrl, $absoluteRootUrl)) {
             return $url;
         }
 
@@ -144,5 +149,45 @@ final class UrlRewriter
         }
 
         return $url;
+    }
+
+    private static function isActionEndpointUrl(string $url): bool
+    {
+        return preg_match('~(?:^|/)action\.php(?:[?/#]|$)~i', $url) === 1;
+    }
+
+    private static function decodeUrlPathForFileParam(string $rel): string
+    {
+        if (preg_match('#^(i(?:\.php)?\?)(.*)$#s', $rel, $m) === 1) {
+            $prefix = $m[1];
+            $rest = $m[2];
+            $ampPos = strpos($rest, '&');
+            if ($ampPos === false) {
+                return $prefix . rawurldecode($rest);
+            }
+            return $prefix . rawurldecode(substr($rest, 0, $ampPos)) . substr($rest, $ampPos);
+        }
+
+        $qPos = strpos($rel, '?');
+        if ($qPos === false) {
+            return rawurldecode($rel);
+        }
+
+        return rawurldecode(substr($rel, 0, $qPos)) . substr($rel, $qPos);
+    }
+
+    private static function hasUnencodedFilenameHash(string $url): bool
+    {
+        $hashPos = strpos($url, '#');
+        if ($hashPos === false) {
+            return false;
+        }
+        $before = substr($url, 0, $hashPos);
+        $after = substr($url, $hashPos + 1);
+        if (str_contains($before, '?') || str_contains($after, '/')) {
+            return false;
+        }
+        return PathAndUrlPolicy::stemAndExt($before) === null
+            && preg_match('/\.[a-zA-Z0-9]{2,5}$/', $after) === 1;
     }
 }
