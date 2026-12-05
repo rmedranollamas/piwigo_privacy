@@ -35,6 +35,11 @@ final class AccessVerifier
         'mp3', 'm4a', 'flac', 'wav', 'ogg', 'opus', 'aac', 'pdf', 'vtt', 'srt',
     ];
 
+    /** @var string[] Safe raster formats eligible for metadata-stripped cache generation (matching DerivativeGenerator) */
+    private const SAFE_STRIP_RASTER_EXTS = [
+        'jpg', 'jpeg', 'jpe', 'png', 'gif', 'webp', 'avif', 'heic', 'heif', 'tif', 'tiff', 'bmp', 'jxl',
+    ];
+
     /**
      * @param AuthenticatedPrincipal|array<string, mixed> $principalOrUser
      * @throws HttpException
@@ -264,12 +269,19 @@ final class AccessVerifier
                     throw new HttpException($denyCode, 'Shared download of non-streamable archive denied');
                 }
             }
-        } elseif (($isOrigPhoto || self::isHighResRepSourceExt($origExt)) && !$enabledHigh) {
-            // SEC-005: Enforce HD limits for both picture_ext originals and high-res RAW/TIFF/HEIC/HDR originals.
-            $largestType = self::resolveLargestEnabledType();
-            $largest = $largestType !== null ? DerivativeImage::get_one($largestType, $srcImage) : null;
-            if ($largest === null || !$largest->same_as_source()) {
+        } elseif (!$enabledHigh) {
+            if (!$isOrigPhoto && self::isHighResRepSourceExt($origExt)) {
+                // SEC-005: Non-picture_ext high-res originals (TIFF/HEIC/RAW/PSD/AVIF/JXL) fall back to a
+                // 128x128 mimetype icon in Piwigo's SrcImage when representative_ext is null and skip EXIF stripping;
+                // always require enabled_high.
                 throw new HttpException($denyCode, 'High resolution access denied');
+            }
+            if ($isOrigPhoto) {
+                $largestType = self::resolveLargestEnabledType();
+                $largest = $largestType !== null ? DerivativeImage::get_one($largestType, $srcImage) : null;
+                if (self::isMimetypeSrcImage($srcImage) || $largest === null || !$largest->same_as_source()) {
+                    throw new HttpException($denyCode, 'High resolution access denied');
+                }
             }
         }
 
@@ -332,7 +344,7 @@ final class AccessVerifier
                 ? IMG_MEDIUM
                 : self::resolveLargestEnabledType();
             $limitDeriv = $limitType !== null ? DerivativeImage::get_one($limitType, $srcImage) : null;
-            if ($limitDeriv === null || !$limitDeriv->same_as_source()) {
+            if (self::isMimetypeSrcImage($srcImage) || $limitDeriv === null || !$limitDeriv->same_as_source()) {
                 $status = $denyCode ?? ((\function_exists('is_a_guest') && !(bool) \is_a_guest()) ? 403 : 401);
                 throw new HttpException($status, 'High resolution fallback denied');
             }
@@ -387,24 +399,38 @@ final class AccessVerifier
                 $srcImage = new SrcImage($resolvedInfo);
                 $largestType = self::resolveLargestEnabledType();
                 $largest = $largestType !== null ? DerivativeImage::get_one($largestType, $srcImage) : null;
-                if ($largest === null || !$largest->same_as_source()) {
+                if (self::isMimetypeSrcImage($srcImage) || $largest === null || !$largest->same_as_source()) {
                     throw new HttpException($denyCode, 'High resolution access denied');
                 }
             }
             return;
         }
 
-        if ($part === 'e' && class_exists('SrcImage') && class_exists('DerivativeImage')) {
+        if ($part === 'e') {
             $checkRelPath = $fileRelPath ?? ($srcPath !== '' ? self::preserveDbPrefix($srcPath) : '');
             $resolvedInfo = $checkRelPath !== ''
                 ? self::withDiskDimensionsIfMissing($infoMap, $checkRelPath, $rootPath)
                 : $infoMap;
+            if (!class_exists('SrcImage') || !class_exists('DerivativeImage')) {
+                if (self::isHighResRepSourceExt($srcExt)) {
+                    throw new HttpException($denyCode, 'High resolution access denied');
+                }
+                return;
+            }
+
             $srcImage = new SrcImage($resolvedInfo);
             $isOrigPhoto = (bool) $srcImage->is_original();
-            if ($isOrigPhoto || self::isHighResRepSourceExt($srcExt)) {
+
+            // SEC-005: Unconditionally require enabled_high for non-picture_ext high-res originals
+            // (prevents Piwigo SrcImage::is_mimetype() 128x128 icon bypass when representative_ext is null).
+            if (!$isOrigPhoto && self::isHighResRepSourceExt($srcExt)) {
+                throw new HttpException($denyCode, 'High resolution access denied');
+            }
+
+            if ($isOrigPhoto) {
                 $largestType = self::resolveLargestEnabledType();
                 $largest = $largestType !== null ? DerivativeImage::get_one($largestType, $srcImage) : null;
-                if ($largest === null || !$largest->same_as_source()) {
+                if (self::isMimetypeSrcImage($srcImage) || $largest === null || !$largest->same_as_source()) {
                     throw new HttpException($denyCode, 'High resolution access denied');
                 }
             }
@@ -534,7 +560,7 @@ final class AccessVerifier
             return false;
         }
         $ext = PathAndUrlPolicy::extension($relPath);
-        if (!in_array($ext, $config->pictureExt, true) || $ext === 'svg' || $ext === 'svgz') {
+        if (!in_array($ext, $config->pictureExt, true) || !in_array($ext, self::SAFE_STRIP_RASTER_EXTS, true)) {
             return false;
         }
         if ($config->stripMetadata || !$config->showExif) {
@@ -548,6 +574,15 @@ final class AccessVerifier
             return true;
         }
         return false;
+    }
+
+    /**
+     * Detects Piwigo's SrcImage::is_mimetype() fallback (128x128 mimetype icon when representative_ext is null)
+     * so HD/pshare resolution checks never mistakenly treat an unknown non-photo original as small (SEC-005).
+     */
+    private static function isMimetypeSrcImage(object $srcImage): bool
+    {
+        return method_exists($srcImage, 'is_mimetype') && (bool) $srcImage->is_mimetype();
     }
 
     private static function buildStrippedCacheRelPath(string $sourceRelPath, Config $config): string
@@ -708,7 +743,7 @@ final class AccessVerifier
                         $resolvedRepInfo = self::withDiskDimensionsIfMissing($candidate, $repRel, $rootPath);
                         $srcImage = new SrcImage($resolvedRepInfo);
                         $med = DerivativeImage::get_one(IMG_MEDIUM, $srcImage);
-                        if ($med === null || !$med->same_as_source()) {
+                        if (self::isMimetypeSrcImage($srcImage) || $med === null || !$med->same_as_source()) {
                             throw new HttpException($denyCode, 'Shared access limited to medium derivative');
                         }
                     } elseif (!$principal->enabledHigh && $isHighResRepSource) {
@@ -718,7 +753,7 @@ final class AccessVerifier
                         $srcImage = new SrcImage($resolvedRepInfo);
                         $largestType = self::resolveLargestEnabledType();
                         $largest = $largestType !== null ? DerivativeImage::get_one($largestType, $srcImage) : null;
-                        if ($largest === null || !$largest->same_as_source()) {
+                        if (self::isMimetypeSrcImage($srcImage) || $largest === null || !$largest->same_as_source()) {
                             throw new HttpException($denyCode, 'High resolution access denied');
                         }
                     }

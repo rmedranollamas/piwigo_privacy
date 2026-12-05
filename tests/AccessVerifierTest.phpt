@@ -1432,6 +1432,94 @@ fclose($nfPipes[2]);
 Assert::same(0, proc_close($nfProc), (string) $nfErr);
 Assert::same('403:Access control unavailable', $nfOut);
 
+// SEC-005: Non-picture_ext high-res originals with NULL representative_ext AND small dims (Piwigo SrcImage::is_mimetype() 128x128 icon bypass!)
+// MUST be unconditionally denied for non-HD users on BOTH verify() and assertActionDownloadResolutionPermitted(part: 'e'), while HD users succeed!
+$GLOBALS['mock_state']['is_admin'] = false;
+$GLOBALS['mock_state']['is_guest'] = false;
+$GLOBALS['mock_state']['user'] = ['id' => 5, 'level' => 4, 'enabled_high' => 'false', 'forbidden_categories' => '10', 'image_access_list' => ''];
+foreach (['tif', 'heic', 'dng', 'cr3'] as $idx => $ext) {
+    $idNoRep = 320 + $idx;
+    $GLOBALS['mock_state']['images'][$idNoRep] = [
+        'id' => $idNoRep,
+        'path' => './upload/2026/11/norep_' . $ext . '.' . $ext,
+        'level' => 0,
+        'width' => 100,
+        'height' => 100,
+        'representative_ext' => null,
+    ];
+    $GLOBALS['mock_state']['image_cats'][$idNoRep] = [1];
+
+    Assert::exception(
+        static fn () => AccessVerifier::verify(
+            RequestParser::parse(['REQUEST_URI' => '/upload/2026/11/norep_' . $ext . '.' . $ext], $hdrCfg),
+            $hdrCfg,
+            $GLOBALS['mock_state']['user'],
+            $tmpRoot
+        ),
+        HttpException::class,
+        '%a?%High resolution%a?%',
+        403
+    );
+
+    Assert::exception(
+        static fn () => AccessVerifier::assertActionDownloadResolutionPermitted(
+            false,
+            'e',
+            '',
+            false,
+            $GLOBALS['mock_state']['images'][$idNoRep],
+            403
+        ),
+        HttpException::class,
+        '%a?%High resolution%a?%',
+        403
+    );
+}
+// Positive SEC-005: HD user still downloads null-rep .cr3/.tif originals on both verify() and action.php part=e
+$GLOBALS['mock_state']['user']['enabled_high'] = 'true';
+$hdNoRep = AccessVerifier::verify(
+    RequestParser::parse(['REQUEST_URI' => '/upload/2026/11/norep_cr3.cr3'], $hdrCfg),
+    $hdrCfg,
+    $GLOBALS['mock_state']['user'],
+    $tmpRoot
+);
+Assert::same('./upload/2026/11/norep_cr3.cr3', $hdNoRep->serveRelPath);
+AccessVerifier::assertActionDownloadResolutionPermitted(true, 'e', '', false, $GLOBALS['mock_state']['images'][323], 403);
+$GLOBALS['mock_state']['user']['enabled_high'] = 'false';
+
+// SEC-016 item 3: Custom non-raster extension added to picture_ext must NOT route to ensureStrippedOriginal()
+$customNonRasterCfg = Config::fromPiwigoConf([
+    'picture_ext' => ['jpg', 'png', 'pdf', 'svg'],
+    'piwigo_privacy_strip_metadata' => true,
+]);
+Assert::null(AccessVerifier::buildActionStrippedDerivative(
+    $nonHdPrincipal, 'e', '11', ['id' => 251, 'path' => './upload/2026/11/report.pdf', 'width' => 100, 'height' => 100],
+    './upload/2026/11/report.pdf', $tmpRoot . '/', $customNonRasterCfg
+));
+
+// SEC-005 defense-in-depth subprocess: Piwigo SrcImage::is_mimetype() === true (returning same_as_source() === true on 128x128 icon)
+// fails closed on part=r and assertDerivativeFallbackPermitted!
+$mimeSnippet = 'require ' . var_export($autoloadReal, true) . '; '
+    . 'define("IMG_MEDIUM", "medium"); define("IMG_XXLARGE", "xxlarge"); '
+    . 'final class SrcImage { public function __construct(public array $i) {} public function is_original(): int { return 0; } public function is_mimetype(): bool { return true; } } '
+    . 'final class DerivativeImage { public static function get_one(string $t, SrcImage $s): self { return new self(); } public function same_as_source(): bool { return true; } } '
+    . 'final class SizingParams { public function __construct(public array $ideal_size) {} public static function classic(int $w, int $h): self { return new self([$w, $h]); } } '
+    . 'final class DerivativeParams { public function __construct(public SizingParams $sizing) {} } '
+    . '$r = []; '
+    . 'try { PiwigoPrivacy\AccessVerifier::assertActionDownloadResolutionPermitted(false, "r", "pwg_representative", false, ["id" => 1, "path" => "./upload/2026/a.tif", "width" => 128, "height" => 128], 403); $r[] = "LEAK_R"; } catch (PiwigoPrivacy\HttpException $e) { $r[] = "R:" . $e->statusCode; } '
+    . '$pd = new PiwigoPrivacy\ParsedDerivative("me", IMG_MEDIUM, new DerivativeParams(SizingParams::classic(792, 594)), "./upload/2026/pwg_representative/a.jpg", "./_data/i/upload/2026/pwg_representative/a-me.jpg", ".jpg", true, false); '
+    . '$m = PiwigoPrivacy\ResolvedMedia::forGalleryDerivative($pd, ["id" => 1, "path" => "./upload/2026/a.tif"], false); '
+    . 'try { PiwigoPrivacy\AccessVerifier::assertDerivativeFallbackPermitted($m, new PiwigoPrivacy\DerivativeResult("./upload/2026/pwg_representative/a.jpg", false, unchangedFallback: true), 403); $r[] = "LEAK_FB"; } catch (PiwigoPrivacy\HttpException $e) { $r[] = "FB:" . $e->statusCode; } '
+    . 'echo implode(",", $r);';
+$mimeProc = proc_open([PHP_BINARY, '-r', $mimeSnippet], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $mPipes);
+Assert::type('resource', $mimeProc);
+$mOut = stream_get_contents($mPipes[1]);
+$mErr = stream_get_contents($mPipes[2]);
+fclose($mPipes[1]);
+fclose($mPipes[2]);
+Assert::same(0, proc_close($mimeProc), (string) $mErr);
+Assert::same('R:403,FB:403', $mOut);
+
 
 
 

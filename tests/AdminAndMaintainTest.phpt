@@ -73,6 +73,9 @@ class Template
 class pwg_image
 {
     public static function get_library(?string $library = null, ?string $ext = null): string|false { return 'gd'; }
+    public static function get_rotation_angle(string $source_filepath): int { return 0; }
+    public static function get_rotation_code_from_angle(int $angle): int { return 0; }
+    public static function get_rotation_angle_from_code(int|string $code): int { return 0; }
 }
 
 function check_status(int $lvl): void {}
