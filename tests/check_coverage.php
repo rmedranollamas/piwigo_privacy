@@ -18,15 +18,40 @@ if ($rootDir === false) {
 }
 
 $threshold = 95.0;
-$tests = glob(__DIR__ . '/*Test.phpt');
-if (!is_array($tests) || $tests === []) {
+$fileThreshold = 80.0;
+
+$tests = [];
+$testIter = new RecursiveIteratorIterator(
+    new RecursiveDirectoryIterator(__DIR__, FilesystemIterator::SKIP_DOTS)
+);
+foreach ($testIter as $entry) {
+    if (!$entry instanceof SplFileInfo || !$entry->isFile()) {
+        continue;
+    }
+    $path = $entry->getPathname();
+    $relFromTests = str_replace('\\', '/', substr($path, strlen(__DIR__) + 1));
+    if (str_starts_with($relFromTests, '.sub_')
+        || str_contains($relFromTests, '/.sub_')
+        || str_starts_with($relFromTests, 'output/')
+        || str_contains($relFromTests, '/output/')
+    ) {
+        continue;
+    }
+    if (str_ends_with($entry->getFilename(), 'Test.phpt')) {
+        $tests[] = $path;
+    }
+}
+if ($tests === []) {
     fwrite(STDERR, "ERROR: No *Test.phpt files found.\n");
     exit(1);
 }
 sort($tests);
 
-$covTmpDir = sys_get_temp_dir() . '/pwg_priv_cov_' . bin2hex(random_bytes(5));
-mkdir($covTmpDir, 0755, true);
+$covTmpDir = sys_get_temp_dir() . '/pwg_priv_cov_' . bin2hex(random_bytes(8));
+if (!mkdir($covTmpDir, 0700, true) && !is_dir($covTmpDir)) {
+    fwrite(STDERR, "ERROR: Unable to create temporary coverage directory.\n");
+    exit(1);
+}
 
 $prependFile = $covTmpDir . '/pcov_collector.php';
 $prependCode = <<<'PHP'
@@ -39,16 +64,21 @@ if (extension_loaded('pcov') && getenv('PWG_COV_OUT_DIR') !== false) {
             $data = \pcov\collect(\pcov\all);
             $outDir = getenv('PWG_COV_OUT_DIR');
             if (is_string($outDir) && is_dir($outDir)) {
-                @file_put_contents(
-                    $outDir . '/' . getmypid() . '_' . bin2hex(random_bytes(4)) . '.cov',
-                    serialize($data)
-                );
+                $target = $outDir . '/' . getmypid() . '_' . bin2hex(random_bytes(4)) . '.cov';
+                $written = file_put_contents($target, serialize($data), LOCK_EX);
+                if ($written === false) {
+                    fwrite(STDERR, "ERROR: Failed to write PCOV coverage output to {$target}\n");
+                }
             }
         });
     });
 }
 PHP;
-file_put_contents($prependFile, $prependCode);
+if (file_put_contents($prependFile, $prependCode) === false) {
+    fwrite(STDERR, "ERROR: Unable to write PCOV collector script.\n");
+    exit(1);
+}
+@chmod($prependFile, 0600);
 
 $cleanup = static function () use ($covTmpDir): void {
     if (!is_dir($covTmpDir)) {
@@ -101,21 +131,50 @@ if ($failures !== []) {
     exit(1);
 }
 
-$realGetPhp = realpath($rootDir . '/get.php') ?: ($rootDir . '/get.php');
-$realMainInc = realpath($rootDir . '/main.inc.php') ?: ($rootDir . '/main.inc.php');
-
-$productionFiles = [
-    $realGetPhp,
-    $realMainInc,
-    realpath($rootDir . '/maintain.class.php') ?: ($rootDir . '/maintain.class.php'),
-    realpath($rootDir . '/admin.php') ?: ($rootDir . '/admin.php'),
-];
-foreach (glob($rootDir . '/include/*.php') ?: [] as $incFile) {
-    $realInc = realpath($incFile);
-    if ($realInc !== false) {
-        $productionFiles[] = $realInc;
+$rootEntryFiles = ['get.php', 'main.inc.php', 'maintain.class.php', 'admin.php'];
+$productionFiles = [];
+$resolvedEntries = [];
+foreach ($rootEntryFiles as $entryRel) {
+    $resolved = realpath($rootDir . '/' . $entryRel);
+    if ($resolved === false) {
+        fwrite(STDERR, "ERROR: Expected production entrypoint missing: {$entryRel}\n");
+        exit(1);
     }
+    $resolvedEntries[$entryRel] = $resolved;
+    $productionFiles[] = $resolved;
 }
+$realGetPhp = $resolvedEntries['get.php'];
+$realMainInc = $resolvedEntries['main.inc.php'];
+
+$includeDir = $rootDir . '/include';
+if (!is_dir($includeDir)) {
+    fwrite(STDERR, "ERROR: Production include directory not found: {$includeDir}\n");
+    exit(1);
+}
+$includeIter = new RecursiveIteratorIterator(
+    new RecursiveDirectoryIterator($includeDir, FilesystemIterator::SKIP_DOTS)
+);
+$includeCount = 0;
+foreach ($includeIter as $entry) {
+    if (!$entry instanceof SplFileInfo || !$entry->isFile()) {
+        continue;
+    }
+    if (!str_ends_with($entry->getFilename(), '.php')) {
+        continue;
+    }
+    $realInc = realpath($entry->getPathname());
+    if ($realInc === false) {
+        fwrite(STDERR, "ERROR: Unable to resolve production file: {$entry->getPathname()}\n");
+        exit(1);
+    }
+    $productionFiles[] = $realInc;
+    $includeCount++;
+}
+if ($includeCount === 0) {
+    fwrite(STDERR, "ERROR: No production PHP files discovered under include/.\n");
+    exit(1);
+}
+$productionFiles = array_values(array_unique($productionFiles));
 sort($productionFiles);
 
 /** @var array<string, array<int, int>> $merged */
@@ -124,14 +183,30 @@ foreach ($productionFiles as $f) {
     $merged[$f] = [];
 }
 
+$covFiles = glob($covTmpDir . '/*.cov');
+if (!is_array($covFiles) || count($covFiles) < count($tests)) {
+    $foundCount = is_array($covFiles) ? count($covFiles) : 0;
+    fwrite(STDERR, sprintf(
+        "ERROR: Expected at least %d coverage artifact(s) from %d test suite(s), found %d.\n",
+        count($tests),
+        count($tests),
+        $foundCount
+    ));
+    exit(1);
+}
+sort($covFiles);
+
 $subPrefix = $rootDir . '/tests/.sub_';
-foreach (glob($covTmpDir . '/*.cov') ?: [] as $covFile) {
+$covErrors = [];
+foreach ($covFiles as $covFile) {
     $raw = @file_get_contents($covFile);
-    if (!is_string($raw)) {
+    if (!is_string($raw) || $raw === '') {
+        $covErrors[] = basename($covFile) . ': failed to read coverage data';
         continue;
     }
-    $data = @unserialize($raw);
+    $data = @unserialize($raw, ['allowed_classes' => false]);
     if (!is_array($data)) {
+        $covErrors[] = basename($covFile) . ': failed to unserialize coverage data';
         continue;
     }
     foreach ($data as $filePath => $lines) {
@@ -163,9 +238,18 @@ foreach (glob($covTmpDir . '/*.cov') ?: [] as $covFile) {
     }
 }
 
+if ($covErrors !== []) {
+    foreach ($covErrors as $err) {
+        fwrite(STDERR, "ERROR: Coverage artifact failure: {$err}\n");
+    }
+    exit(1);
+}
+
 $verboseMissed = in_array('--verbose-missed', $argv ?? [], true);
 $totalCovered = 0;
 $totalExecutable = 0;
+$unloadedFiles = [];
+$belowFileFloor = [];
 $rows = [];
 
 foreach ($merged as $file => $lines) {
@@ -181,7 +265,15 @@ foreach ($merged as $file => $lines) {
             $missedLines[] = $lineNo;
         }
     }
-    $pct = $executable > 0 ? ($covered / $executable) * 100.0 : 100.0;
+    if ($executable === 0) {
+        $pct = 0.0;
+        $unloadedFiles[] = $rel;
+    } else {
+        $pct = ($covered / $executable) * 100.0;
+        if ($pct < $fileThreshold) {
+            $belowFileFloor[] = sprintf('%s (%.2f%% < %.1f%%)', $rel, $pct, $fileThreshold);
+        }
+    }
     $totalCovered += $covered;
     $totalExecutable += $executable;
     $rows[] = [
@@ -198,10 +290,14 @@ usort($rows, static fn (array $a, array $b): int => $a['pct'] <=> $b['pct']);
 fwrite(STDOUT, sprintf("%-38s %8s %12s   %s\n", 'File', 'Cov %', 'Lines', 'Sample Missed'));
 fwrite(STDOUT, str_repeat('-', 84) . "\n");
 foreach ($rows as $r) {
-    $limit = $verboseMissed ? 999 : 10;
-    $missedSample = implode(',', array_slice($r['missed'], 0, $limit));
-    if (count($r['missed']) > $limit) {
-        $missedSample .= ',...';
+    if ($r['executable'] === 0) {
+        $missedSample = '[UNLOADED]';
+    } else {
+        $limit = $verboseMissed ? 999 : 10;
+        $missedSample = implode(',', array_slice($r['missed'], 0, $limit));
+        if (count($r['missed']) > $limit) {
+            $missedSample .= ',...';
+        }
     }
     fwrite(STDOUT, sprintf(
         "%-38s %7.2f%% %5d/%-6d %s\n",
@@ -216,15 +312,28 @@ foreach ($rows as $r) {
 $aggregatePct = $totalExecutable > 0 ? ($totalCovered / $totalExecutable) * 100.0 : 0.0;
 fwrite(STDOUT, str_repeat('-', 84) . "\n");
 fwrite(STDOUT, sprintf(
-    "%-38s %7.2f%% %5d/%-6d (threshold: %.1f%%)\n",
+    "%-38s %7.2f%% %5d/%-6d (threshold: %.1f%%, per-file: %.1f%%)\n",
     'TOTAL',
     $aggregatePct,
     $totalCovered,
     $totalExecutable,
-    $threshold
+    $threshold,
+    $fileThreshold
 ));
 
+$failed = false;
+if ($unloadedFiles !== []) {
+    fwrite(STDERR, "ERROR: Unloaded production file(s) with 0 executable lines collected: " . implode(', ', $unloadedFiles) . "\n");
+    $failed = true;
+}
+if ($belowFileFloor !== []) {
+    fwrite(STDERR, "ERROR: File(s) below minimum per-file coverage floor: " . implode(', ', $belowFileFloor) . "\n");
+    $failed = true;
+}
 if ($aggregatePct < $threshold) {
     fwrite(STDERR, sprintf("ERROR: Coverage %.2f%% is below minimum required %.1f%%.\n", $aggregatePct, $threshold));
+    $failed = true;
+}
+if ($failed) {
     exit(1);
 }

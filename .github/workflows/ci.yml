@@ -4,33 +4,113 @@ on:
   push:
     branches: [master, main]
   pull_request:
+  schedule:
+    - cron: '15 6 * * 1'
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  security:
+    name: Security & Supply-Chain Gates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup PHP 8.3
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: '8.3'
+          coverage: none
+
+      - name: Validate composer.json and composer.lock
+        run: composer validate --strict
+
+      - name: Audit locked Composer dependencies
+        run: composer audit --locked --format=plain
+
+      - name: Lint workflows with actionlint and verify action SHA pinning
+        run: |
+          set -euo pipefail
+          ACTIONLINT_VER="1.7.12"
+          ACTIONLINT_SHA256="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+          TMP_AL="$(mktemp -d)"
+          trap 'rm -rf "$TMP_AL"' EXIT
+          curl -fsSL \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VER}/actionlint_${ACTIONLINT_VER}_linux_amd64.tar.gz" \
+            -o "${TMP_AL}/actionlint.tar.gz"
+          printf '%s  %s\n' "$ACTIONLINT_SHA256" "${TMP_AL}/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf "${TMP_AL}/actionlint.tar.gz" -C "$TMP_AL" actionlint
+          "${TMP_AL}/actionlint" -color
+
+          # Enforce full 40-char commit SHA pinning with version comments on every third-party action.
+          UNPINNED="$(grep -En '^[[:space:]]*-?[[:space:]]*uses:[[:space:]]*' .github/workflows/*.yml \
+            | grep -Ev '@[0-9a-f]{40}[[:space:]]+#[[:space:]]+v?[0-9]+\.[0-9]+\.[0-9]+' || true)"
+          if [ -n "$UNPINNED" ]; then
+            echo "ERROR: Unpinned GitHub Action reference(s) found:"
+            echo "$UNPINNED"
+            exit 1
+          fi
+
+      - name: Scan tracked files for leaked secrets and local database configs
+        run: |
+          set -euo pipefail
+          if git ls-files | grep -Eq '(^|/)database\.inc\.php$|(^|/)\.env(\.|$)'; then
+            echo "ERROR: Sensitive environment or database config file is tracked in git."
+            exit 1
+          fi
+          SECRET_REGEX='-----BEGIN (RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9_]{36,}|github_pat_[A-Za-z0-9_]{22,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[0-9A-Za-z-]{10,}|sk_live_[0-9A-Za-z]{24,}'
+          set +e
+          MATCHES="$(git grep -n -E -e "$SECRET_REGEX" -- ':!.github/workflows/ci.yml')"
+          RC=$?
+          set -e
+          if [ "$RC" -eq 0 ]; then
+            echo "ERROR: Potential secret pattern detected in tracked files:"
+            echo "$MATCHES"
+            exit 1
+          elif [ "$RC" -gt 1 ]; then
+            echo "ERROR: Secret scan command failed (exit ${RC})."
+            exit "$RC"
+          fi
+
   php:
     name: PHP ${{ matrix.php }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
+        # PHP 8.2 reaches security EOL on 2026-12-31 (see SECURITY.md).
+        # PHP 8.6 (GA 2026-11-19) will be added once shivammathur/setup-php tags a release beyond 2.40.0 marking 8.6 stable.
         php: ['8.2', '8.3', '8.4', '8.5']
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup PHP ${{ matrix.php }}
-        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
           php-version: ${{ matrix.php }}
           extensions: mbstring, exif, fileinfo, gd, mysqli, intl
           coverage: ${{ (matrix.php == '8.3' || matrix.php == '8.4') && 'pcov' || 'none' }}
 
-      - name: Install Composer dev dependencies
-        run: composer install --no-interaction --no-progress
+      - name: Validate composer.json and install locked dev dependencies
+        run: |
+          composer validate --strict
+          composer install --no-interaction --no-progress
+          composer audit --locked --format=plain
 
       - name: Syntax check (php -l across .php and .phpt)
         run: composer lint
@@ -54,9 +134,12 @@ jobs:
   piwigo16-nginx-e2e:
     name: Piwigo 16.5.0 + MariaDB + Nginx + PHP-FPM E2E
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Nginx, PHP-FPM, MariaDB & PHP extensions
         run: |
@@ -75,8 +158,18 @@ jobs:
           sudo mariadb -e "CREATE USER IF NOT EXISTS 'piwigo'@'127.0.0.1' IDENTIFIED BY 'piwigo_ci_pass';"
           sudo mariadb -e "GRANT ALL PRIVILEGES ON piwigo.* TO 'piwigo'@'127.0.0.1'; FLUSH PRIVILEGES;"
 
+          # Fetch Piwigo 16.5.0 by verified 40-char commit SHA as non-root (SEC-028)
+          PIWIGO_COMMIT="c4dda1a5f4922d504246315256dc5037330efa96" # 16.5.0
+          PIWIGO_STAGE="$(mktemp -d)"
+          git -C "$PIWIGO_STAGE" init --quiet
+          git -C "$PIWIGO_STAGE" remote add origin https://github.com/Piwigo/Piwigo.git
+          git -C "$PIWIGO_STAGE" fetch --depth 1 origin "$PIWIGO_COMMIT"
+          git -C "$PIWIGO_STAGE" checkout --quiet FETCH_HEAD
+          test "$(git -C "$PIWIGO_STAGE" rev-parse HEAD)" = "$PIWIGO_COMMIT"
+          rm -rf "$PIWIGO_STAGE/.git"
           sudo rm -rf /var/www/piwigo
-          sudo git clone --branch 16.5.0 --depth 1 https://github.com/Piwigo/Piwigo.git /var/www/piwigo
+          sudo mv "$PIWIGO_STAGE" /var/www/piwigo
+
           sudo mkdir -p /var/www/piwigo/{upload/2026,galleries,local/config,_data/logs,_data/combined,_data/i,_data/tmp,.well-known/acme-challenge,plugins/piwigo_privacy}
           sudo cp -a . /var/www/piwigo/plugins/piwigo_privacy/
           sudo rm -rf /var/www/piwigo/plugins/piwigo_privacy/{vendor,.git}
@@ -202,7 +295,8 @@ jobs:
               (1, 1), (2, 1), (3, 1), (4, 2), (5, 1), (6, 2)");
           PHP
 
-          FPM_SOCK=$(ls /run/php/php*-fpm.sock | head -n1)
+          FPM_SOCK=$(find /run/php -maxdepth 1 -name 'php*-fpm.sock' -print -quit)
+          test -n "$FPM_SOCK"
           # Inject a static regex rule inside server{} to prove ^~ blocks regex bypasses (SEC-04).
           sudo sed \
             -e 's|listen 80;|listen 127.0.0.1:8088;|' \
@@ -242,8 +336,19 @@ jobs:
           sudo mariadb piwigo -e "TRUNCATE TABLE piwigo_user_cache;"
           test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Referer: http://127.0.0.1:8088/admin.php?page=photos' 'http://127.0.0.1:8088/upload/2026/priv_small_exif.jpg?method=pwg.categories.getList')" = "401"
           test "$(curl -s -o /dev/null -w '%{http_code}' 'http://127.0.0.1:8088/i.php?/upload/2026/priv_small_exif-me.jpg')" = "401"
-          # Case-insensitive fallback gatekeeper (/Upload/...) MUST also block guests (SEC-018)
-          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8088/Upload/2026/priv_small_exif.jpg)" != "200"
+          # SEC-030: Case-insensitive fallback gatekeeper MUST route mixed-case paths to get.php (exact 400 + Vary + private Cache-Control)
+          for CI_URL in \
+            "http://127.0.0.1:8088/Upload/2026/priv_small_exif.jpg" \
+            "http://127.0.0.1:8088/Galleries/2026/priv_small_exif.jpg" \
+            "http://127.0.0.1:8088/_Data/i/upload/2026/priv_small_exif-me.jpg" \
+            "http://127.0.0.1:8088/I.PHP?/upload/2026/priv_small_exif-me.jpg"; do
+            CI_HDR=$(mktemp)
+            curl -s -D "$CI_HDR" -o /dev/null "$CI_URL"
+            grep -qi '^HTTP/.* 400' "$CI_HDR"
+            grep -qi '^Vary: Cookie, X-PIWIGO-API' "$CI_HDR"
+            grep -qi '^Cache-Control: private, no-store' "$CI_HDR"
+            rm -f "$CI_HDR"
+          done
 
           # 4. SEC-006: ?act=logout on image URL MUST NOT log out a cookie-authenticated user!
           COOKIE_JAR=$(mktemp)
@@ -275,11 +380,13 @@ jobs:
             echo "FAIL: EXIF metadata leaked in small original response!"
             exit 1
           fi
+          # shellcheck disable=SC2016
           php -r '$i = getimagesize($argv[1]); if (!$i || $i[0] !== 300 || $i[1] !== 200) exit(1);' "$STRIPPED_OUT"
 
           # 7. PWG-002: Piwigo 16.5.0 GD WebP derivative generation succeeds (200 + RIFF....WEBP magic bytes)
           WEBP_OUT=$(mktemp)
           test "$(curl -s -H "X-PIWIGO-API: $MEMBER_API" -o "$WEBP_OUT" -w '%{http_code}' 'http://127.0.0.1:8088/i.php?/upload/2026/photo-me.webp')" = "200"
+          # shellcheck disable=SC2016
           php -r '$b = file_get_contents($argv[1]); if (substr($b, 0, 4) !== "RIFF" || substr($b, 8, 4) !== "WEBP") exit(1);' "$WEBP_OUT"
 
           # 8. SEC-010 & SEC-020: SVG served via get.php AND action.php enforces attachment + CSP sandbox + private cache
