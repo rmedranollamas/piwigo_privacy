@@ -220,6 +220,7 @@ if (!function_exists('derivative_to_url')) {
     'piwigo_privacy_redirect_header' => \$testMode === 'nginx' ? 'X-Accel-Redirect' : null,
     'piwigo_privacy_strip_metadata' => true,
     'piwigo_privacy_default_redirect' => !empty(\$_SERVER['HTTP_X_TEST_DEFAULT_REDIRECT']),
+    'piwigo_privacy_log_denials' => true,
     'data_location' => '_data/',
     'picture_ext' => ['jpg', 'png', 'webp'],
     'file_ext' => ['jpg', 'png', 'webp', 'pdf'],
@@ -312,7 +313,8 @@ $serverCmd = [
 ];
 $covOut = getenv('PWG_COV_OUT_DIR');
 $covPrepend = getenv('PWG_COV_PREPEND');
-$serverEnv = $_ENV;
+$baseEnv = getenv();
+$serverEnv = is_array($baseEnv) && $baseEnv !== [] ? $baseEnv : null;
 if (is_string($covOut) && $covOut !== '' && is_string($covPrepend) && is_file($covPrepend)) {
     $serverCmd[] = '-d';
     $serverCmd[] = 'opcache.enable=0';
@@ -322,6 +324,7 @@ if (is_string($covOut) && $covOut !== '' && is_string($covPrepend) && is_file($c
     $serverCmd[] = 'pcov.directory=' . realpath(__DIR__ . '/..');
     $serverCmd[] = '-d';
     $serverCmd[] = 'auto_prepend_file=' . $covPrepend;
+    $serverEnv = is_array($serverEnv) ? $serverEnv : [];
     $serverEnv['PWG_COV_OUT_DIR'] = $covOut;
     $serverEnv['PWG_COV_PREPEND'] = $covPrepend;
 }
@@ -468,11 +471,22 @@ $httpRequest = static function (string $method, string $target, array $headers =
     ];
 };
 
+$statusDiag = static function (array $res) use ($serverLog): string {
+    $log = trim((string) @file_get_contents($serverLog));
+    $bodySnippet = substr((string) ($res['body'] ?? ''), 0, 400);
+    return sprintf(
+        "statusLine=%s body=%s serverLog=%s",
+        (string) ($res['statusLine'] ?? ''),
+        json_encode($bodySnippet),
+        $log !== '' ? $log : '<empty>'
+    );
+};
+
 $userApiHdr = ['X-PIWIGO-API' => 'pkid-20261116-useruser123456789012:usersecret'];
 
 // (a) Real JPEG with EXIF served through get.php -> real GD stripped original (200, EXIF stripped, session Expires/Pragma cleared)
 $resStrip = $httpRequest('GET', '/upload/2026/11/exif_small.jpg', $userApiHdr);
-Assert::same(200, $resStrip['status']);
+Assert::same(200, $resStrip['status'], $statusDiag($resStrip));
 Assert::same('image/jpeg', $resStrip['headers']['content-type'] ?? null);
 Assert::same('private, max-age=300, must-revalidate', $resStrip['headers']['cache-control'] ?? null);
 Assert::same('Cookie, X-PIWIGO-API', $resStrip['headers']['vary'] ?? null);
@@ -496,7 +510,7 @@ if (function_exists('exif_read_data')) {
 
 // (b) Real derivative generation over HTTP (cli-server SAPI -> hits DerivativeGenerator non-CLI paths + real GD resize)
 $resDeriv = $httpRequest('GET', '/i.php?/upload/2026/11/big_exif-th.jpg', $userApiHdr);
-Assert::same(200, $resDeriv['status']);
+Assert::same(200, $resDeriv['status'], $statusDiag($resDeriv));
 Assert::same('image/jpeg', $resDeriv['headers']['content-type'] ?? null);
 Assert::notContains('SecretCam', $resDeriv['body']);
 $derivInfo = getimagesizefromstring($resDeriv['body']);
@@ -505,7 +519,7 @@ Assert::same(144, $derivInfo[0]);
 Assert::same(108, $derivInfo[1]);
 
 $resAjax = $httpRequest('GET', '/i.php?/upload/2026/11/big_exif-th.jpg&ajaxload=true', $userApiHdr);
-Assert::same(200, $resAjax['status']);
+Assert::same(200, $resAjax['status'], $statusDiag($resAjax));
 Assert::same('application/json; charset=utf-8', $resAjax['headers']['content-type'] ?? null);
 $ajaxJson = json_decode($resAjax['body'], true);
 Assert::same('/plugins/piwigo_privacy/get.php?img_id=56&file=_data%2Fi%2Fupload%2F2026%2F11%2Fbig_exif-th.jpg', $ajaxJson['url'] ?? null);
@@ -513,17 +527,17 @@ Assert::same('/plugins/piwigo_privacy/get.php?img_id=56&file=_data%2Fi%2Fupload%
 // (c) If-None-Match -> 304 Not Modified with empty body; HEAD -> 200 with matching Content-Length and empty body
 $etag = $resStrip['headers']['etag'];
 $res304 = $httpRequest('GET', '/upload/2026/11/exif_small.jpg', array_merge($userApiHdr, ['If-None-Match' => $etag]));
-Assert::same(304, $res304['status']);
+Assert::same(304, $res304['status'], $statusDiag($res304));
 Assert::same('', $res304['body']);
 
 $resHead = $httpRequest('HEAD', '/upload/2026/11/exif_small.jpg', $userApiHdr);
-Assert::same(200, $resHead['status']);
+Assert::same(200, $resHead['status'], $statusDiag($resHead));
 Assert::same((string) strlen($resStrip['body']), $resHead['headers']['content-length'] ?? null);
 Assert::same('', $resHead['body']);
 
 // (d) Multi-chunk >65536-byte file 200 full stream AND Range: bytes=60000-75000 -> 206 Partial Content
 $resPdfFull = $httpRequest('GET', '/upload/2026/11/manual.pdf', $userApiHdr);
-Assert::same(200, $resPdfFull['status']);
+Assert::same(200, $resPdfFull['status'], $statusDiag($resPdfFull));
 Assert::same('application/pdf', $resPdfFull['headers']['content-type'] ?? null);
 Assert::same('bytes', $resPdfFull['headers']['accept-ranges'] ?? null);
 Assert::same('150000', $resPdfFull['headers']['content-length'] ?? null);
@@ -531,7 +545,7 @@ Assert::contains('sandbox', $resPdfFull['headers']['content-security-policy'] ??
 Assert::same($pdfBytes, $resPdfFull['body']);
 
 $resPdfRange = $httpRequest('GET', '/upload/2026/11/manual.pdf', array_merge($userApiHdr, ['Range' => 'bytes=60000-75000']));
-Assert::same(206, $resPdfRange['status']);
+Assert::same(206, $resPdfRange['status'], $statusDiag($resPdfRange));
 Assert::same('bytes 60000-75000/150000', $resPdfRange['headers']['content-range'] ?? null);
 Assert::same('15001', $resPdfRange['headers']['content-length'] ?? null);
 Assert::same(substr($pdfBytes, 60000, 15001), $resPdfRange['body']);
@@ -546,7 +560,7 @@ usleep(100000);
 
 // (e) MODE_NGINX -> real X-Accel-Redirect header + empty body
 $resNginx = $httpRequest('GET', '/upload/2026/11/manual.pdf', array_merge($userApiHdr, ['X-Test-Mode' => 'nginx']));
-Assert::same(200, $resNginx['status']);
+Assert::same(200, $resNginx['status'], $statusDiag($resNginx));
 Assert::same('/_pwg_priv/upload/2026/11/manual.pdf', $resNginx['headers']['x-accel-redirect'] ?? null);
 Assert::same('application/pdf', $resNginx['headers']['content-type'] ?? null);
 Assert::same('', $resNginx['body']);
@@ -554,39 +568,39 @@ Assert::same('', $resNginx['body']);
 // (f) PUT / DELETE -> 405 Method Not Allowed with Allow: GET, HEAD
 foreach (['PUT', 'DELETE'] as $badMethod) {
     $res405 = $httpRequest($badMethod, '/upload/2026/11/exif_small.jpg');
-    Assert::same(405, $res405['status']);
+    Assert::same(405, $res405['status'], $statusDiag($res405));
     Assert::same('GET, HEAD', $res405['headers']['allow'] ?? null);
     Assert::same('Method Not Allowed', $res405['body']);
 }
 
 // (g) Auth failure (401 WWW-Authenticate / 403 / 302 Location) and inactive plugin (503)
 $res401 = $httpRequest('GET', '/upload/2026/11/level4.jpg');
-Assert::same(401, $res401['status']);
+Assert::same(401, $res401['status'], $statusDiag($res401));
 Assert::same('Piwigo realm="Piwigo"', $res401['headers']['www-authenticate'] ?? null);
 Assert::same('Access Denied', $res401['body']);
 
 $res403 = $httpRequest('GET', '/upload/2026/11/level8.jpg', $userApiHdr);
-Assert::same(403, $res403['status']);
+Assert::same(403, $res403['status'], $statusDiag($res403));
 Assert::false(isset($res403['headers']['www-authenticate']));
 Assert::same('Forbidden', $res403['body']);
 
 $res302 = $httpRequest('GET', '/upload/2026/11/level4.jpg', ['X-Test-Default-Redirect' => '1']);
-Assert::same(302, $res302['status']);
+Assert::same(302, $res302['status'], $statusDiag($res302));
 Assert::same('/plugins/piwigo_privacy/default.png', $res302['headers']['location'] ?? null);
 Assert::same('', $res302['body']);
 
 $res503 = $httpRequest('GET', '/upload/2026/11/exif_small.jpg', ['X-Test-Inactive' => '1']);
-Assert::same(503, $res503['status']);
+Assert::same(503, $res503['status'], $statusDiag($res503));
 Assert::same('Service Unavailable', $res503['body']);
 
 // (h) Non-removable output buffer in cli-server SAPI breaks drainOutputBuffers() cleanly without looping
 $resNonRemovableOb = $httpRequest('GET', '/upload/2026/11/exif_small.jpg', array_merge($userApiHdr, ['X-Test-Non-Removable-Ob' => '1']));
-Assert::same(200, $resNonRemovableOb['status']);
+Assert::same(200, $resNonRemovableOb['status'], $statusDiag($resNonRemovableOb));
 Assert::same($resStrip['body'], $resNonRemovableOb['body']);
 
 // Trailing lightweight request + brief settle so all prior requests finish double-shutdown .cov flushing before SIGTERM
 $resTail = $httpRequest('HEAD', '/upload/2026/11/exif_small.jpg', $userApiHdr);
-Assert::same(200, $resTail['status']);
+Assert::same(200, $resTail['status'], $statusDiag($resTail));
 usleep(100000);
 
 // Cleanly terminate php -S after all HTTP requests so any pending .cov files flush before Tester exits

@@ -43,7 +43,9 @@ final class SqlitePiwigoDb
         $this->pshareKeysTable = defined('PSHARE_KEYS_TABLE') ? (string) constant('PSHARE_KEYS_TABLE') : $tablePrefix . 'pshare_keys';
         $this->now = $now ?? gmdate('Y-m-d H:i:s');
 
-        $this->pdo = new \PDO('sqlite::memory:');
+        $this->pdo = class_exists(\Pdo\Sqlite::class)
+            ? new \Pdo\Sqlite('sqlite::memory:')
+            : new \PDO('sqlite::memory:');
         $this->pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
         $this->pdo->setAttribute(\PDO::ATTR_DEFAULT_FETCH_MODE, \PDO::FETCH_ASSOC);
 
@@ -460,7 +462,7 @@ final class SqlitePiwigoDb
 
     private function registerSqliteFunctions(): void
     {
-        $this->pdo->sqliteCreateFunction('NOW', fn (): string => $this->now, 0);
+        $this->registerSqliteFunction('NOW', fn (): string => $this->now, 0);
 
         $likeMatcher = static function (mixed $pattern, mixed $subject, mixed $escape = '\\'): int {
             if ($pattern === null || $subject === null) {
@@ -493,8 +495,18 @@ final class SqlitePiwigoDb
             return $matched === 1 ? 1 : 0;
         };
 
-        $this->pdo->sqliteCreateFunction('like', $likeMatcher, 2);
-        $this->pdo->sqliteCreateFunction('like', $likeMatcher, 3);
+        $this->registerSqliteFunction('like', $likeMatcher, 2);
+        $this->registerSqliteFunction('like', $likeMatcher, 3);
+    }
+
+    private function registerSqliteFunction(string $name, callable $callback, int $numArgs): void
+    {
+        if (class_exists(\Pdo\Sqlite::class) && $this->pdo instanceof \Pdo\Sqlite) {
+            $this->pdo->createFunction($name, $callback, $numArgs);
+            return;
+        }
+
+        $this->pdo->sqliteCreateFunction($name, $callback, $numArgs);
     }
 
     private function createSchema(): void
