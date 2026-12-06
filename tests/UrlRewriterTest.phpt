@@ -179,4 +179,58 @@ Assert::same(
     PiwigoPrivacy\RequestParser::parse(['REQUEST_URI' => $iPlainUri], $specialPhpCfg)->normalizedPath
 );
 
+// 9. Nginx rewriteUrls=true legacy /<id>/... idempotency, non-media route preservation, and token preservation without rewriting
+$nginxRewriteCfg = Config::fromPiwigoConf([
+    'piwigo_privacy_mode' => 'nginx',
+    'piwigo_privacy_rewrite_urls' => true,
+    'upload_dir' => '../pwg-uploads',
+]);
+$nginxLegacy = UrlRewriter::modifyUrl('https://gallery.tld/piwigo/../pwg-uploads/2026/pic.jpg#view', 88, $nginxRewriteCfg, 'https://gallery.tld/piwigo/');
+Assert::same('https://gallery.tld/piwigo/88/pwg-uploads/2026/pic.jpg#view', $nginxLegacy);
+Assert::same($nginxLegacy, UrlRewriter::modifyUrl($nginxLegacy, 88, $nginxRewriteCfg, 'https://gallery.tld/piwigo/'));
 
+// Theme icons with null/'0' IDs and negative IDs remain untouched by modifyUrl
+Assert::same(
+    'https://gallery.tld/piwigo/themes/modus/icon.png',
+    UrlRewriter::modifyUrl('https://gallery.tld/piwigo/themes/modus/icon.png', null, $phpCfg, 'https://gallery.tld/piwigo/')
+);
+Assert::same(
+    'https://gallery.tld/piwigo/themes/modus/icon.png',
+    UrlRewriter::modifyUrl('https://gallery.tld/piwigo/themes/modus/icon.png', '0', $phpCfg, 'https://gallery.tld/piwigo/')
+);
+Assert::same(
+    './upload/2026/a.jpg',
+    UrlRewriter::modifyUrl('./upload/2026/a.jpg', -5, $phpCfg, './')
+);
+Assert::same(
+    './upload/2026/a.jpg',
+    UrlRewriter::modifyUrl('./upload/2026/a.jpg', '-5', $phpCfg, './')
+);
+
+// Nginx mode (rewriteUrls=false) still appends pshare + auth tokens cleanly without rewriting path to get.php
+$nginxTokenUrl = UrlRewriter::transformGalleryUrl(
+    'https://gallery.tld/piwigo/upload/2026/pic.jpg?b=1#h',
+    88,
+    $nginxNoRewriteCfg,
+    'https://gallery.tld/piwigo/',
+    'https://gallery.tld/piwigo/',
+    $pshareKey,
+    $authKey
+);
+Assert::same(
+    'https://gallery.tld/piwigo/upload/2026/pic.jpg?b=1&pshare=' . $pshareKey . '&auth=' . $authKey . '#h',
+    $nginxTokenUrl
+);
+// Re-applying transformGalleryUrl does not duplicate existing pshare/auth params
+Assert::same(
+    $nginxTokenUrl,
+    UrlRewriter::transformGalleryUrl(
+        $nginxTokenUrl,
+        88,
+        $nginxNoRewriteCfg,
+        'https://gallery.tld/piwigo/',
+        'https://gallery.tld/piwigo/',
+        $pshareKey,
+        $authKey
+    )
+);

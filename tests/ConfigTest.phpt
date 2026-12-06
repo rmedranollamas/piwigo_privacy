@@ -158,10 +158,15 @@ $cfgDerivConst = Config::fromPiwigoConf([]);
 Assert::same('_custom_derivs/', $cfgDerivConst->derivativeDir);
 Assert::contains('_custom_derivs', $cfgDerivConst->getAllowedMediaRoots(false));
 
-// Shared autoload.php ignores non-PiwigoPrivacy and traversal class names safely
+// Shared autoload.php ignores non-PiwigoPrivacy, empty, null-byte, and traversal class names safely (covers include/autoload.php L14)
 require_once __DIR__ . '/../include/autoload.php';
 Assert::false(class_exists('UnrelatedVendor\\MissingClass'));
+Assert::false(class_exists('PiwigoPrivacy\\'));
 Assert::false(class_exists('PiwigoPrivacy\\..\\EvilClass'));
+Assert::false(class_exists("PiwigoPrivacy\\Bad\0Class"));
+spl_autoload_call('PiwigoPrivacy\\');
+spl_autoload_call('PiwigoPrivacy\\..\\EvilClass');
+spl_autoload_call("PiwigoPrivacy\\Bad\0Class");
 
 // SEC-034: Cache-Control tokenization (field-qualified private=, x-private, no-store-custom, quoted s-maxage, unclosed quotes)
 Assert::same(
@@ -220,5 +225,34 @@ Assert::same(
     Config::fromPiwigoConf(['piwigo_privacy_default_image' => 'themes/default/denied.png'])->defaultImage
 );
 
+// Additional Config coercion edge cases: invalid mode, explicit rewriteUrls overrides, negative/non-numeric thresholds, dot upload_dir, serialized mime_types_for_ext
+$cfgInvalidMode = Config::fromPiwigoConf([
+    'piwigo_privacy_mode' => 'apache',
+    'piwigo_privacy_redirect_header' => 'X-Accel-Redirect',
+    'piwigo_privacy_rewrite_urls' => true,
+    'derivatives_strip_metadata_threshold' => -42,
+    'data_location' => './',
+    'upload_dir' => '..',
+    'mime_types_for_ext' => serialize(['VTT' => ['text/vtt'], 'bad' => []]),
+]);
+Assert::same(Config::MODE_NGINX, $cfgInvalidMode->mode);
+Assert::true($cfgInvalidMode->rewriteUrls);
+Assert::same(0, $cfgInvalidMode->stripMetadataThreshold);
+Assert::same('_data/', $cfgInvalidMode->dataLocation);
+Assert::same(['upload/', 'galleries/'], $cfgInvalidMode->getDirectMediaPrefixes());
+Assert::same('text/vtt', $cfgInvalidMode->mimeTypesByExt['vtt']);
+Assert::false(isset($cfgInvalidMode->mimeTypesByExt['bad']));
 
+$cfgPhpNoRewrite = Config::fromPiwigoConf([
+    'piwigo_privacy_mode' => 'php',
+    'piwigo_privacy_redirect_header' => 'X-Accel-Redirect',
+    'piwigo_privacy_rewrite_urls' => false,
+    'derivatives_strip_metadata_threshold' => 'not-a-number',
+]);
+Assert::same(Config::MODE_PHP, $cfgPhpNoRewrite->mode);
+Assert::null($cfgPhpNoRewrite->redirectHeader);
+Assert::false($cfgPhpNoRewrite->rewriteUrls);
+Assert::same(256000, $cfgPhpNoRewrite->stripMetadataThreshold);
+Assert::same('piwigo_privacy', Config::resolvePluginDirName('/'));
+Assert::same('fallback_dir', Config::resolvePluginDirName('/opt/plugins/fallback_dir'));
 

@@ -2,22 +2,34 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/bootstrap.php';
+require_once __DIR__ . '/helpers/SqlitePiwigoDb.php';
 init_piwigo_derivative_models();
 
 use PiwigoPrivacy\Config;
 use PiwigoPrivacy\FrontController;
 use Tester\Assert;
 
-define('IMAGES_TABLE', 'piwigo_images');
-define('CATEGORIES_TABLE', 'piwigo_categories');
-define('IMAGE_CATEGORY_TABLE', 'piwigo_image_category');
-define('IMAGE_FORMAT_TABLE', 'piwigo_image_format');
-define('PSHARE_KEYS_TABLE', 'piwigo_pshare_keys');
+if (!extension_loaded('gd')) {
+    Tester\Environment::skip('GD extension is required');
+}
+
 define('ACCESS_GUEST', 1);
 
+$db = new SqlitePiwigoDb();
+$db->setNow('2026-12-06 12:00:00');
+$db->installGlobalFunctions();
+
 $GLOBALS['fc_state'] = [
-    'user' => ['id' => 5, 'level' => 4, 'enabled_high' => 'false', 'forbidden_categories' => '', 'image_access_type' => 'NOT IN', 'image_access_list' => ''],
+    'user' => [
+        'id' => 5,
+        'level' => 4,
+        'enabled_high' => 'false',
+        'forbidden_categories' => '20',
+        'image_access_type' => 'NOT IN',
+        'image_access_list' => '104',
+    ],
     'pshare_key' => str_repeat('ShareKey12', 3),
+    'expired_pshare_key' => str_repeat('ExpiredKey', 3),
     'auth_key' => str_repeat('NotifAuth1', 3),
     'logs' => [],
 ];
@@ -29,10 +41,9 @@ $GLOBALS['logger'] = new class {
     }
 };
 
-function is_admin(): bool { return false; }
-function is_a_guest(): bool { return ($GLOBALS['fc_state']['user']['id'] ?? 2) === 2; }
+function is_admin(): bool { return (int) ($GLOBALS['user']['id'] ?? 2) === 1; }
+function is_a_guest(): bool { return (int) ($GLOBALS['user']['id'] ?? 2) === 2; }
 function is_autorize_status(int $lvl): bool { return true; }
-function pwg_db_real_escape_string(string $s): string { return addslashes($s); }
 function auth_key_login(string $key, bool $byHeader = false): bool
 {
     if ($key === $GLOBALS['fc_state']['auth_key']) {
@@ -41,57 +52,90 @@ function auth_key_login(string $key, bool $byHeader = false): bool
     }
     return false;
 }
-function build_user(int $uid, bool $c = true): array { return $GLOBALS['fc_state']['user']; }
-function get_sql_condition_FandF(array $f, ?string $p = null): string { return ''; }
-function pwg_query(string $sql): array
+function build_user(int $uid, bool $c = true): array
 {
-    if (str_contains($sql, 'FROM `' . PSHARE_KEYS_TABLE . '`')) {
-        return [['uuid' => $GLOBALS['fc_state']['pshare_key']]];
+    if ($uid === 5) {
+        return $GLOBALS['fc_state']['user'];
     }
-    if (str_contains($sql, 'FROM `' . IMAGES_TABLE . '`')) {
-        return [[
-            'id' => 99,
-            'path' => './upload/2026/a b/small #1.jpg',
-            'width' => 400,
-            'height' => 300,
-            'rotation' => 0,
-            'coi' => null,
-            'level' => 0,
-        ]];
-    }
-    return [['1' => 1]];
-}
-function pwg_db_fetch_assoc(array &$rows): array|false
-{
-    $r = array_shift($rows);
-    return $r ?? false;
+    return [
+        'id' => $uid,
+        'level' => 0,
+        'enabled_high' => 'false',
+        'forbidden_categories' => '',
+        'image_access_type' => 'NOT IN',
+        'image_access_list' => '',
+    ];
 }
 
-class FcImageDouble
-{
-    public string $library = 'gd';
-    public int $w = 400;
-    public int $h = 300;
-    public function get_width(): int { return $this->w; }
-    public function get_height(): int { return $this->h; }
-    public function rotate(int $r): bool { return true; }
-    public function crop(int $w, int $h, int $l, int $t): bool { $this->w = $w; $this->h = $h; return true; }
-    public function resize(int $w, int $h): bool { $this->w = $w; $this->h = $h; return true; }
-    public function sharpen(float|int $s): int { return 0; }
-    public function compose(object $o, int $x, int $y, int $op): bool { return true; }
-    public function strip(): bool { return true; }
-    public function set_compression_quality(int $q): bool { return true; }
-    public function write(string $p): void { file_put_contents($p, 'STRIPPED_OR_DERIV'); }
-    public function destroy(): void {}
-}
+// Helper to create a real GD JPEG with an embedded TIFF/EXIF APP1 segment (Make="SecretCam")
+$createExifJpeg = static function (string $destPath, int $w = 400, int $h = 300): void {
+    $im = imagecreatetruecolor($w, $h);
+    $c = imagecolorallocate($im, 40, 120, 200);
+    imagefilledrectangle($im, 0, 0, $w - 1, $h - 1, $c);
+    ob_start();
+    imagejpeg($im, null, 85);
+    $raw = (string) ob_get_clean();
+
+    $tiff = "II\x2a\x00\x08\x00\x00\x00"
+        . "\x02\x00"
+        . "\x0f\x01\x02\x00\x0a\x00\x00\x00\x26\x00\x00\x00" // Tag 0x010F Make (ASCII, len 10, offset 38)
+        . "\x12\x01\x03\x00\x01\x00\x00\x00\x01\x00\x00\x00" // Tag 0x0112 Orientation = 1
+        . "\x00\x00\x00\x00"
+        . "SecretCam\x00";
+    $exifPayload = "Exif\x00\x00" . $tiff;
+    $app1 = "\xFF\xE1" . pack('n', strlen($exifPayload) + 2) . $exifPayload;
+    file_put_contents($destPath, substr($raw, 0, 2) . $app1 . substr($raw, 2));
+};
+
+$createPng = static function (string $destPath, int $w = 240, int $h = 180): void {
+    $im = imagecreatetruecolor($w, $h);
+    imagealphablending($im, false);
+    imagesavealpha($im, true);
+    $col = imagecolorallocatealpha($im, 10, 180, 90, 30);
+    imagefilledrectangle($im, 0, 0, $w - 1, $h - 1, $col);
+    imagepng($im, $destPath);
+};
 
 $root = create_test_temp_dir('pwg_priv_fc_');
 mkdir($root . '/upload/2026/a b', 0755, true);
 mkdir($root . '/themes/default', 0755, true);
 mkdir($root . '/_data/i/upload/2026/a b', 0755, true);
 mkdir($root . '/_data/tmp', 0755, true);
-file_put_contents($root . '/upload/2026/a b/small #1.jpg', 'RAW_SMALL_EXIF');
-file_put_contents($root . '/themes/default/icon.png', 'ICON_BYTES');
+
+$smallExifPath = $root . '/upload/2026/a b/small #1.jpg';
+$createExifJpeg($smallExifPath, 400, 300);
+$createExifJpeg($root . '/upload/2026/level4.jpg', 400, 300);
+$createExifJpeg($root . '/upload/2026/level8.jpg', 400, 300);
+$createExifJpeg($root . '/upload/2026/forbidden_cat.jpg', 400, 300);
+$createExifJpeg($root . '/upload/2026/multi_cat.jpg', 400, 300);
+$createExifJpeg($root . '/upload/2026/denied_list.jpg', 400, 300);
+$createPng($root . '/themes/default/icon.png', 240, 180);
+
+// Seed real SQLite schema with categories, images, ACL links, and pshare keys
+$db->seedCategory(10, 'Public Album');
+$db->seedCategory(20, 'Private Album');
+
+$db->seedImage(99, './upload/2026/a b/small #1.jpg', 0, 400, 300);
+$db->linkImageCategory(99, 10);
+
+$db->seedImage(100, './upload/2026/level4.jpg', 4, 400, 300);
+$db->linkImageCategory(100, 10);
+
+$db->seedImage(101, './upload/2026/level8.jpg', 8, 400, 300);
+$db->linkImageCategory(101, 10);
+
+$db->seedImage(102, './upload/2026/forbidden_cat.jpg', 0, 400, 300);
+$db->linkImageCategory(102, 20);
+
+$db->seedImage(103, './upload/2026/multi_cat.jpg', 0, 400, 300);
+$db->linkImageCategories(103, [20, 10]);
+
+$db->seedImage(104, './upload/2026/denied_list.jpg', 0, 400, 300);
+$db->linkImageCategory(104, 10);
+
+$db->seedPshareKey($GLOBALS['fc_state']['pshare_key'], 99, '2026-12-31 23:59:59');
+$db->seedPshareKey(str_repeat('ValidLvl4K', 3), 100, '2026-12-31 23:59:59');
+$db->seedPshareKey($GLOBALS['fc_state']['expired_pshare_key'], 100, '2026-12-06 12:00:00'); // <= NOW()
 
 $nginxCfg = Config::fromPiwigoConf([
     'piwigo_privacy_redirect_header' => 'X-Accel-Redirect',
@@ -101,7 +145,7 @@ $nginxCfg = Config::fromPiwigoConf([
     'piwigo_privacy_log_denials' => true,
 ]);
 
-// 1. Small original accessed by non-HD user with strip_metadata=true triggers KIND_STRIPPED_ORIGINAL -> serves from _data/i/!
+// 1. Small original accessed by non-HD user with strip_metadata=true triggers KIND_STRIPPED_ORIGINAL -> real GdImageAdapter strips EXIF!
 $user = $GLOBALS['fc_state']['user'];
 $GLOBALS['user'] = $user;
 $rStrip = new FakeResponse();
@@ -111,13 +155,24 @@ FrontController::handle(
     $user,
     $root . '/',
     $rStrip->createResponder(),
-    '/',
-    static fn (string $p): object => new FcImageDouble()
+    '/'
 );
 Assert::same('/_pwg_priv/_data/i/upload/2026/a%20b/small%20%231-stripped.jpg', $rStrip->getHeader('X-Accel-Redirect'));
-Assert::true(is_file($root . '/_data/i/upload/2026/a b/small #1-stripped.jpg'));
+$strippedFile = $root . '/_data/i/upload/2026/a b/small #1-stripped.jpg';
+Assert::true(is_file($strippedFile));
+$strippedBytes = (string) file_get_contents($strippedFile);
+Assert::notContains('SecretCam', $strippedBytes);
+$strippedInfo = getimagesize($strippedFile);
+Assert::same(400, $strippedInfo[0]);
+Assert::same(300, $strippedInfo[1]);
+if (function_exists('exif_read_data')) {
+    $srcExif = @exif_read_data($smallExifPath, 'IFD0', true);
+    Assert::same('SecretCam', $srcExif['IFD0']['Make'] ?? null);
+    $outExif = @exif_read_data($strippedFile, 'IFD0', true);
+    Assert::false(isset($outExif['IFD0']['Make']));
+}
 
-// 2. ajaxload=true preserves ?b=, ?pshare=, ?auth= and percent-encodes segments cleanly!
+// 2. ajaxload=true preserves ?b=, ?pshare=, ?auth=, generates real GD medium derivative, and percent-encodes segments cleanly!
 $userGuest = ['id' => 2, 'level' => 0, 'enabled_high' => 'false', 'forbidden_categories' => '', 'image_access_type' => 'NOT IN', 'image_access_list' => ''];
 $GLOBALS['user'] = $userGuest;
 $rAjax = new FakeResponse();
@@ -128,7 +183,7 @@ FrontController::handle(
     $root . '/',
     $rAjax->createResponder(),
     'https://gallery.example.com/',
-    static fn (string $p): object => new FcImageDouble(),
+    null,
     $GLOBALS['fc_state']['auth_key'],
     false
 );
@@ -138,6 +193,9 @@ Assert::same(
     'https://gallery.example.com/_data/i/upload/2026/a%20b/small%20%231-me.jpg?b=42&pshare=' . $GLOBALS['fc_state']['pshare_key'] . '&auth=' . $GLOBALS['fc_state']['auth_key'],
     $decoded['url']
 );
+$meDerivFile = $root . '/_data/i/upload/2026/a b/small #1-me.jpg';
+Assert::true(is_file($meDerivFile));
+Assert::notContains('SecretCam', (string) file_get_contents($meDerivFile));
 
 // 3. SEC-036: ajaxload=true under MODE_PHP (rewriteUrls=true) encodes '#' filename cleanly without fragment corruption & round-trips!
 $phpCfg = Config::fromPiwigoConf([
@@ -153,8 +211,7 @@ FrontController::handle(
     $user,
     $root . '/',
     $rAjaxPhp->createResponder(),
-    '/',
-    static fn (string $p): object => new FcImageDouble()
+    '/'
 );
 Assert::same(200, $rAjaxPhp->status);
 $decodedPhp = json_decode($rAjaxPhp->body, true);
@@ -176,14 +233,13 @@ FrontController::handle(
     $user,
     $root . '/',
     $rAjaxNoApiLeak->createResponder(),
-    'https://gallery.example.com/',
-    static fn (string $p): object => new FcImageDouble()
+    'https://gallery.example.com/'
 );
 Assert::same(200, $rAjaxNoApiLeak->status);
 Assert::notContains('pkid-', $rAjaxNoApiLeak->body);
 Assert::notContains('auth=', $rAjaxNoApiLeak->body);
 
-// 4. KIND_DERIVATIVE_THEME materializes into _data/i/themes/... and serves via X-Accel-Redirect
+// 4. KIND_DERIVATIVE_THEME materializes real resized PNG via GdImageAdapter into _data/i/themes/... and serves via X-Accel-Redirect
 $rTheme = new FakeResponse();
 FrontController::handle(
     ['REQUEST_URI' => '/i.php?/themes/default/icon-th.png'],
@@ -191,13 +247,17 @@ FrontController::handle(
     $user,
     $root . '/',
     $rTheme->createResponder(),
-    '/',
-    static fn (string $p): object => new FcImageDouble()
+    '/'
 );
 Assert::same('/_pwg_priv/_data/i/themes/default/icon-th.png', $rTheme->getHeader('X-Accel-Redirect'));
+$themeThumb = $root . '/_data/i/themes/default/icon-th.png';
+Assert::true(is_file($themeThumb));
+$thumbSize = getimagesize($themeThumb);
+Assert::same(144, $thumbSize[0]);
+Assert::same(108, $thumbSize[1]);
 
 // 5. Unexpected Throwable inside image factory returns safe 500 without leaking exception detail & logs sanitized denial
-unlink($root . '/_data/i/upload/2026/a b/small #1-stripped.jpg');
+unlink($strippedFile);
 $rErr = new FakeResponse();
 $GLOBALS['fc_state']['logs'] = [];
 FrontController::handle(
@@ -317,8 +377,7 @@ FrontController::handle(
     $user,
     $root . '/',
     $rAjaxThemePhp->createResponder(),
-    '/',
-    static fn (string $p): object => new FcImageDouble()
+    '/'
 );
 Assert::same('{"url":"/_data/i/themes/default/icon-th.png"}', $rAjaxThemePhp->body);
 
@@ -335,8 +394,7 @@ FrontController::handle(
     $user,
     $root . '/',
     $rAjaxBase->createResponder(),
-    '/gallery/',
-    static fn (string $p): object => new FcImageDouble()
+    '/gallery/'
 );
 Assert::contains('"/gallery/99/_data/i/upload/2026/a%20b/small%20%231-me.jpg"', $rAjaxBase->body);
 
@@ -359,7 +417,8 @@ if (is_string($prevErrLog)) {
 $GLOBALS['logger'] = $savedLogger;
 Assert::same(405, $rNoLogger->status);
 
-// 9. ISM-004: Subprocess test verifying FrontController's shutdown guard catches uncatchable die()/exit() inside legacy image factories!
+// 9. ISM-004: Subprocess tests verifying FrontController's shutdown guard catches uncatchable die()/exit()
+//    and handles non-removable output buffers (FrontController.php L56 break) cleanly!
 $dieScript = $root . '/_data/tmp/die_guard.php';
 $autoloadPath = var_export(realpath(__DIR__ . '/../include/autoload.php'), true);
 $rootExport = var_export($root . '/', true);
@@ -385,6 +444,7 @@ final class DerivativeParams {
     public bool \$use_watermark = false;
     public float \$sharpen = 0.0;
     public function __construct(public SizingParams \$sizing) {}
+    public function compute_final_size(array \$in): array { return \$in; }
 }
 final class ImageStdParams {
     public static array \$custom = [];
@@ -394,8 +454,12 @@ final class ImageStdParams {
 \$r = {$rootExport};
 \$cfg = PiwigoPrivacy\Config::fromPiwigoConf(['piwigo_privacy_redirect_header' => 'X-Accel-Redirect']);
 \$u = ['id' => 1, 'level' => 8, 'enabled_high' => 'true', 'forbidden_categories' => '', 'image_access_type' => 'NOT IN', 'image_access_list' => ''];
-ob_start();
-echo 'STRAY_DIE_TEXT';
+if (!empty(\$_ENV['NON_REMOVABLE_OB'])) {
+    ob_start(static fn (string \$b): string => \$b, 0, 0);
+} else {
+    ob_start();
+    echo 'STRAY_DIE_TEXT';
+}
 PiwigoPrivacy\FrontController::handle(
     ['REQUEST_URI' => '/i.php?/themes/default/icon-me.png'],
     \$cfg,
@@ -407,28 +471,41 @@ PiwigoPrivacy\FrontController::handle(
 );
 PHP);
 
-$dieCmd = [PHP_BINARY];
-$covOut = getenv('PWG_COV_OUT_DIR');
-$covPrepend = getenv('PWG_COV_PREPEND');
-if (is_string($covOut) && $covOut !== '' && is_string($covPrepend) && is_file($covPrepend)) {
-    $dieCmd[] = '-d';
-    $dieCmd[] = 'pcov.enabled=1';
-    $dieCmd[] = '-d';
-    $dieCmd[] = 'pcov.directory=' . realpath(__DIR__ . '/..');
-    $dieCmd[] = '-d';
-    $dieCmd[] = 'auto_prepend_file=' . $covPrepend;
-}
-$dieCmd[] = $dieScript;
-$proc = proc_open($dieCmd, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, null, $_ENV);
-Assert::type('resource', $proc);
-$dieStdout = stream_get_contents($pipes[1]);
-$dieStderr = stream_get_contents($pipes[2]);
-fclose($pipes[1]);
-fclose($pipes[2]);
-$dieRc = proc_close($proc);
-Assert::same(0, $dieRc, (string) $dieStderr);
-Assert::same('', $dieStderr);
-Assert::same('Internal Server Error', $dieStdout);
+$runDieGuard = static function (array $envExtra = []) use ($dieScript): array {
+    $dieCmd = [PHP_BINARY, '-d', 'variables_order=EGPCS'];
+    $covOut = getenv('PWG_COV_OUT_DIR');
+    $covPrepend = getenv('PWG_COV_PREPEND');
+    $childEnv = array_merge($_ENV, $envExtra);
+    if (is_string($covOut) && $covOut !== '' && is_string($covPrepend) && is_file($covPrepend)) {
+        $dieCmd[] = '-d';
+        $dieCmd[] = 'pcov.enabled=1';
+        $dieCmd[] = '-d';
+        $dieCmd[] = 'pcov.directory=' . realpath(__DIR__ . '/..');
+        $dieCmd[] = '-d';
+        $dieCmd[] = 'auto_prepend_file=' . $covPrepend;
+        $childEnv['PWG_COV_OUT_DIR'] = $covOut;
+        $childEnv['PWG_COV_PREPEND'] = $covPrepend;
+    }
+    $dieCmd[] = $dieScript;
+    $proc = proc_open($dieCmd, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, null, $childEnv);
+    Assert::type('resource', $proc);
+    $stdout = stream_get_contents($pipes[1]);
+    $stderr = stream_get_contents($pipes[2]);
+    fclose($pipes[1]);
+    fclose($pipes[2]);
+    $rc = proc_close($proc);
+    return ['code' => $rc, 'stdout' => $stdout, 'stderr' => $stderr];
+};
+
+$dieRes = $runDieGuard();
+Assert::same(0, $dieRes['code'], (string) $dieRes['stderr']);
+Assert::same('', $dieRes['stderr']);
+Assert::same('Internal Server Error', $dieRes['stdout']);
+
+$nonRemovableRes = $runDieGuard(['NON_REMOVABLE_OB' => '1']);
+Assert::same(0, $nonRemovableRes['code'], (string) $nonRemovableRes['stderr']);
+Assert::same('', $nonRemovableRes['stderr']);
+Assert::same('Internal Server Error', $nonRemovableRes['stdout']);
 
 // 10. Debug denial logging with missing REQUEST_URI logs uri=-
 $GLOBALS['fc_state']['logs'] = [];
@@ -443,3 +520,120 @@ FrontController::handle(
 );
 Assert::same(405, $rNoUri->status);
 Assert::contains('uri=-', $GLOBALS['fc_state']['logs'][0]['msg']);
+
+// 11. Real SQLite ACL/category/level/pshare denials & allowances flowing end-to-end through FrontController::handle()
+$streamCfg = Config::fromPiwigoConf([
+    'piwigo_privacy_mode' => 'php',
+    'piwigo_privacy_strip_metadata' => true,
+    'piwigo_privacy_allow_special_chars' => true,
+]);
+
+// 11a. User 5 (level=4, forbidden_categories='20', image_access_list='104') -> level4.jpg allowed (200, stripped JPEG)
+$GLOBALS['user'] = $GLOBALS['fc_state']['user'];
+$rLvl4Ok = new FakeResponse();
+FrontController::handle(
+    ['REQUEST_URI' => '/upload/2026/level4.jpg'],
+    $streamCfg,
+    $GLOBALS['user'],
+    $root . '/',
+    $rLvl4Ok->createResponder(),
+    '/'
+);
+Assert::same(200, $rLvl4Ok->status);
+Assert::same('image/jpeg', $rLvl4Ok->getHeader('Content-Type'));
+Assert::notContains('SecretCam', $rLvl4Ok->body);
+$lvl4ImgInfo = getimagesizefromstring($rLvl4Ok->body);
+Assert::same(400, $lvl4ImgInfo[0]);
+Assert::same(300, $lvl4ImgInfo[1]);
+
+// 11b. User 5 (level=4) -> level8.jpg denied 403
+$rLvl8Deny = new FakeResponse();
+FrontController::handle(
+    ['REQUEST_URI' => '/upload/2026/level8.jpg'],
+    $streamCfg,
+    $GLOBALS['user'],
+    $root . '/',
+    $rLvl8Deny->createResponder(),
+    '/'
+);
+Assert::same(403, $rLvl8Deny->status);
+Assert::same('Forbidden', $rLvl8Deny->body);
+
+// 11c. User 5 -> forbidden_cat.jpg (only in category 20) denied 403
+$rCatDeny = new FakeResponse();
+FrontController::handle(
+    ['REQUEST_URI' => '/upload/2026/forbidden_cat.jpg'],
+    $streamCfg,
+    $GLOBALS['user'],
+    $root . '/',
+    $rCatDeny->createResponder(),
+    '/'
+);
+Assert::same(403, $rCatDeny->status);
+
+// 11d. User 5 -> multi_cat.jpg (in both forbidden cat 20 and allowed cat 10) ALLOWED 200
+$rMultiCatOk = new FakeResponse();
+FrontController::handle(
+    ['REQUEST_URI' => '/upload/2026/multi_cat.jpg'],
+    $streamCfg,
+    $GLOBALS['user'],
+    $root . '/',
+    $rMultiCatOk->createResponder(),
+    '/'
+);
+Assert::same(200, $rMultiCatOk->status);
+Assert::notContains('SecretCam', $rMultiCatOk->body);
+
+// 11e. User 5 -> denied_list.jpg (excluded by image_access_list='104') denied 403
+$rListDeny = new FakeResponse();
+FrontController::handle(
+    ['REQUEST_URI' => '/upload/2026/denied_list.jpg'],
+    $streamCfg,
+    $GLOBALS['user'],
+    $root . '/',
+    $rListDeny->createResponder(),
+    '/'
+);
+Assert::same(403, $rListDeny->status);
+
+// 11f. Guest (id=2, level=0) -> level4.jpg denied 401; valid pshare allows small #1.jpg; expired pshare (<= NOW()) denied 401
+$freshGuest = ['id' => 2, 'level' => 0, 'enabled_high' => 'false', 'forbidden_categories' => '', 'image_access_type' => 'NOT IN', 'image_access_list' => ''];
+$GLOBALS['user'] = $freshGuest;
+$rGuestDeny = new FakeResponse();
+FrontController::handle(
+    ['REQUEST_URI' => '/upload/2026/level4.jpg'],
+    $streamCfg,
+    $freshGuest,
+    $root . '/',
+    $rGuestDeny->createResponder(),
+    '/'
+);
+Assert::same(401, $rGuestDeny->status);
+Assert::true($rGuestDeny->hasHeaderPrefix('WWW-Authenticate:'));
+
+$freshGuestPshare = ['id' => 2, 'level' => 0, 'enabled_high' => 'false', 'forbidden_categories' => '', 'image_access_type' => 'NOT IN', 'image_access_list' => ''];
+$GLOBALS['user'] = $freshGuestPshare;
+$rGuestPshareOk = new FakeResponse();
+FrontController::handle(
+    ['REQUEST_URI' => '/upload/2026/level4.jpg?pshare=' . str_repeat('ValidLvl4K', 3)],
+    $streamCfg,
+    $freshGuestPshare,
+    $root . '/',
+    $rGuestPshareOk->createResponder(),
+    '/'
+);
+Assert::same(200, $rGuestPshareOk->status);
+Assert::notContains('SecretCam', $rGuestPshareOk->body);
+
+$freshGuestExpired = ['id' => 2, 'level' => 0, 'enabled_high' => 'false', 'forbidden_categories' => '', 'image_access_type' => 'NOT IN', 'image_access_list' => ''];
+$GLOBALS['user'] = $freshGuestExpired;
+$rGuestPshareExpired = new FakeResponse();
+FrontController::handle(
+    ['REQUEST_URI' => '/upload/2026/level4.jpg?pshare=' . $GLOBALS['fc_state']['expired_pshare_key']],
+    $streamCfg,
+    $freshGuestExpired,
+    $root . '/',
+    $rGuestPshareExpired->createResponder(),
+    '/'
+);
+Assert::same(401, $rGuestPshareExpired->status);

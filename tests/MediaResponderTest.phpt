@@ -523,6 +523,202 @@ Assert::same('gzip', $rSvgzPhp->getHeader('Content-Encoding'));
 Assert::contains('attachment;', (string) $rSvgzPhp->getHeader('Content-Disposition'));
 Assert::contains('sandbox', (string) $rSvgzPhp->getHeader('Content-Security-Policy'));
 
+// 22. Multi-tag & weak W/ If-None-Match lists, plus future If-Modified-Since (200, not 304)
+$rInmWeakSingle = new FakeResponse();
+$rInmWeakSingle->createResponder()->serveFile('./upload/2026/a+b/clip #1.mp4', $root . '/', $phpCfg, [
+    'HTTP_IF_NONE_MATCH' => 'W/' . $etag,
+]);
+Assert::same(304, $rInmWeakSingle->status);
+Assert::same('', $rInmWeakSingle->body);
+
+$rInmMultiMatch = new FakeResponse();
+$rInmMultiMatch->createResponder()->serveFile('./upload/2026/a+b/clip #1.mp4', $root . '/', $phpCfg, [
+    'HTTP_IF_NONE_MATCH' => '"other-tag", W/' . $etag . ', "third"',
+]);
+Assert::same(304, $rInmMultiMatch->status);
+Assert::same('', $rInmMultiMatch->body);
+
+$rInmMultiMiss = new FakeResponse();
+$rInmMultiMiss->createResponder()->serveFile('./upload/2026/a+b/clip #1.mp4', $root . '/', $phpCfg, [
+    'HTTP_IF_NONE_MATCH' => '"other-tag", "third"',
+]);
+Assert::same(200, $rInmMultiMiss->status);
+Assert::same('0123456789ABCDEFGHIJ', $rInmMultiMiss->body);
+
+$rImsFuture = new FakeResponse();
+$rImsFuture->createResponder()->serveFile('./upload/2026/a+b/clip #1.mp4', $root . '/', $phpCfg, [
+    'HTTP_IF_MODIFIED_SINCE' => 'Wed, 21 Oct 2099 07:28:00 GMT',
+]);
+Assert::same(200, $rImsFuture->status);
+Assert::same('0123456789ABCDEFGHIJ', $rImsFuture->body);
+
+// 23. Same-second mtime >= time() If-Range with matching Last-Modified returns 200 (not 206) per RFC 9110 §13.1.5
+$sameSecMp4 = $root . '/upload/2026/samesec.mp4';
+file_put_contents($sameSecMp4, '0123456789');
+$nowTs = time();
+touch($sameSecMp4, $nowTs);
+$sameSecLastMod = gmdate('D, d M Y H:i:s', $nowTs) . ' GMT';
+$rSameSecIr = new FakeResponse();
+$rSameSecIr->createResponder()->serveFile('./upload/2026/samesec.mp4', $root . '/', $phpCfg, [
+    'HTTP_RANGE' => 'bytes=0-3',
+    'HTTP_IF_RANGE' => $sameSecLastMod,
+]);
+Assert::same(200, $rSameSecIr->status);
+Assert::same('0123456789', $rSameSecIr->body);
+
+// 24. 0-byte file: 200 OK with empty body & Range: bytes=0-0 -> 416 with bytes */0
+$emptyMp4 = $root . '/upload/2026/empty.mp4';
+file_put_contents($emptyMp4, '');
+$rEmpty200 = new FakeResponse();
+$rEmpty200->createResponder()->serveFile('./upload/2026/empty.mp4', $root . '/', $phpCfg, ['REQUEST_METHOD' => 'GET']);
+Assert::same(200, $rEmpty200->status);
+Assert::same('0', $rEmpty200->getHeader('Content-Length'));
+Assert::same('', $rEmpty200->body);
+
+$rEmpty416 = new FakeResponse();
+$rEmpty416->createResponder()->serveFile('./upload/2026/empty.mp4', $root . '/', $phpCfg, [
+    'REQUEST_METHOD' => 'GET',
+    'HTTP_RANGE' => 'bytes=0-0',
+]);
+Assert::same(416, $rEmpty416->status);
+Assert::same('bytes */0', $rEmpty416->getHeader('Content-Range'));
+Assert::same('0', $rEmpty416->getHeader('Content-Length'));
+
+// 25. Range honored on application/pdf & text/vtt vs ignored on image/jpeg and HEAD
+$mediaCfg = Config::fromPiwigoConf([
+    'file_ext' => ['jpg', 'mp4', 'pdf', 'vtt', 'html', 'xml', 'swf'],
+]);
+file_put_contents($root . '/upload/2026/doc.pdf', '%PDF-1.4-TEST-DOCUMENT');
+file_put_contents($root . '/upload/2026/subs.vtt', "WEBVTT\n\n00:00.000 --> 00:01.000\nHi\n");
+file_put_contents($root . '/upload/2026/pic.jpg', 'JPEG_PAYLOAD_BYTES');
+
+$rPdfRange = new FakeResponse();
+$rPdfRange->createResponder()->serveFile('./upload/2026/doc.pdf', $root . '/', $mediaCfg, [
+    'REQUEST_METHOD' => 'GET',
+    'HTTP_RANGE' => 'bytes=0-7',
+]);
+Assert::same(206, $rPdfRange->status);
+Assert::same('bytes', $rPdfRange->getHeader('Accept-Ranges'));
+Assert::same('bytes 0-7/22', $rPdfRange->getHeader('Content-Range'));
+Assert::same('%PDF-1.4', $rPdfRange->body);
+Assert::null($rPdfRange->getHeader('Content-Disposition'));
+Assert::contains('sandbox', (string) $rPdfRange->getHeader('Content-Security-Policy'));
+
+$rVttRange = new FakeResponse();
+$rVttRange->createResponder()->serveFile('./upload/2026/subs.vtt', $root . '/', $mediaCfg, [
+    'REQUEST_METHOD' => 'GET',
+    'HTTP_RANGE' => 'bytes=0-5',
+]);
+Assert::same(206, $rVttRange->status);
+Assert::same('bytes', $rVttRange->getHeader('Accept-Ranges'));
+Assert::same('text/vtt; charset=utf-8', $rVttRange->getHeader('Content-Type'));
+Assert::same('WEBVTT', $rVttRange->body);
+
+$rJpgRange = new FakeResponse();
+$rJpgRange->createResponder()->serveFile('./upload/2026/pic.jpg', $root . '/', $mediaCfg, [
+    'REQUEST_METHOD' => 'GET',
+    'HTTP_RANGE' => 'bytes=0-3',
+]);
+Assert::same(200, $rJpgRange->status);
+Assert::null($rJpgRange->getHeader('Accept-Ranges'));
+Assert::null($rJpgRange->getHeader('Content-Range'));
+Assert::same('JPEG_PAYLOAD_BYTES', $rJpgRange->body);
+
+$rHeadRange = new FakeResponse();
+$rHeadRange->createResponder()->serveFile('./upload/2026/a+b/clip #1.mp4', $root . '/', $mediaCfg, [
+    'REQUEST_METHOD' => 'HEAD',
+    'HTTP_RANGE' => 'bytes=0-3',
+]);
+Assert::same(200, $rHeadRange->status);
+Assert::same('20', $rHeadRange->getHeader('Content-Length'));
+Assert::null($rHeadRange->getHeader('Content-Range'));
+Assert::same('', $rHeadRange->body);
+
+// 26. Multi-chunk (>65536 bytes) streamHandle() streaming and cross-chunk Range requests
+$bigBytes = '';
+for ($i = 0; $i < 10000; $i++) {
+    $bigBytes .= sprintf('%015d|', $i); // 16 bytes * 10000 = 160000 bytes
+}
+$bigPdf = $root . '/upload/2026/big.pdf';
+file_put_contents($bigPdf, $bigBytes);
+
+$rBigFull = new FakeResponse();
+$rBigFull->createResponder()->serveFile('./upload/2026/big.pdf', $root . '/', $mediaCfg, ['REQUEST_METHOD' => 'GET']);
+Assert::same(200, $rBigFull->status);
+Assert::same('160000', $rBigFull->getHeader('Content-Length'));
+Assert::same($bigBytes, $rBigFull->body);
+
+$rBigCrossChunk = new FakeResponse();
+$rBigCrossChunk->createResponder()->serveFile('./upload/2026/big.pdf', $root . '/', $mediaCfg, [
+    'REQUEST_METHOD' => 'GET',
+    'HTTP_RANGE' => 'bytes=60000-75000',
+]);
+Assert::same(206, $rBigCrossChunk->status);
+Assert::same('bytes 60000-75000/160000', $rBigCrossChunk->getHeader('Content-Range'));
+Assert::same('15001', $rBigCrossChunk->getHeader('Content-Length'));
+Assert::same(substr($bigBytes, 60000, 15001), $rBigCrossChunk->body);
+
+$rBigMultiChunkRange = new FakeResponse();
+$rBigMultiChunkRange->createResponder()->serveFile('./upload/2026/big.pdf', $root . '/', $mediaCfg, [
+    'REQUEST_METHOD' => 'GET',
+    'HTTP_RANGE' => 'bytes=70000-159999',
+]);
+Assert::same(206, $rBigMultiChunkRange->status);
+Assert::same('90000', $rBigMultiChunkRange->getHeader('Content-Length'));
+Assert::same(substr($bigBytes, 70000, 90000), $rBigMultiChunkRange->body);
+
+// 27. Built-in ACTIVE_ATTACHMENT_EXTS (html, xml, swf) attachment + sandbox CSP; sendAjaxDerivativeJson HEAD;
+//     unknown status fallback (415 -> 'Error') in sendError(); ftp:// rejected in defaultImage
+file_put_contents($root . '/upload/2026/page.html', '<script>alert(1)</script>');
+file_put_contents($root . '/upload/2026/data.xml', '<root/>');
+file_put_contents($root . '/upload/2026/movie.swf', 'FWS');
+foreach (['./upload/2026/page.html', './upload/2026/data.xml', './upload/2026/movie.swf'] as $builtInActive) {
+    $rActBuiltIn = new FakeResponse();
+    $rActBuiltIn->createResponder()->serveFile($builtInActive, $root . '/', $mediaCfg, ['REQUEST_METHOD' => 'GET']);
+    Assert::same(200, $rActBuiltIn->status);
+    Assert::contains('attachment;', (string) $rActBuiltIn->getHeader('Content-Disposition'));
+    Assert::contains('sandbox', (string) $rActBuiltIn->getHeader('Content-Security-Policy'));
+}
+
+$rAjaxHead = new FakeResponse();
+$rAjaxHead->createResponder()->sendAjaxDerivativeJson('/_data/i/upload/2026/pic-me.jpg', 'HEAD');
+Assert::same(200, $rAjaxHead->status);
+Assert::same('application/json; charset=utf-8', $rAjaxHead->getHeader('Content-Type'));
+Assert::true((int) $rAjaxHead->getHeader('Content-Length') > 0);
+Assert::same('', $rAjaxHead->body);
+
+$rErr415 = new FakeResponse();
+$rErr415->createResponder()->sendError(new HttpException(415, 'Unsupported Media Type'), $mediaCfg, '/');
+Assert::same(415, $rErr415->status);
+Assert::same('Error', $rErr415->body);
+
+$ftpCfg = Config::fromPiwigoConf([
+    'piwigo_privacy_default_redirect' => true,
+    'piwigo_privacy_default_image' => 'ftp://cdn.example.com/denied.png',
+]);
+$rFtp = new FakeResponse();
+$rFtp->createResponder()->sendError(new HttpException(403, 'Forbidden'), $ftpCfg, '/');
+Assert::same(403, $rFtp->status);
+Assert::null($rFtp->getHeader('Location'));
+
+// 28. Unreadable file (chmod 0000) throws 404 cleanly without emitting partial headers
+$unreadable = $root . '/upload/2026/unreadable.jpg';
+file_put_contents($unreadable, 'SECRET');
+chmod($unreadable, 0000);
+try {
+    $rUnreadable = new FakeResponse();
+    Assert::exception(
+        static fn () => $rUnreadable->createResponder()->serveFile('./upload/2026/unreadable.jpg', $root . '/', $mediaCfg, ['REQUEST_METHOD' => 'GET']),
+        HttpException::class,
+        null,
+        404
+    );
+    Assert::same([], $rUnreadable->headers);
+} finally {
+    @chmod($unreadable, 0644);
+}
+
+
 
 
 

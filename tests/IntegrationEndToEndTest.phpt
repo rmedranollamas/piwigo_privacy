@@ -2,23 +2,26 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/bootstrap.php';
+require_once __DIR__ . '/helpers/SqlitePiwigoDb.php';
 init_piwigo_derivative_models();
 
+use PiwigoPrivacy\AccessVerifier;
+use PiwigoPrivacy\Authenticator;
 use PiwigoPrivacy\Config;
+use PiwigoPrivacy\DerivativeGenerator;
 use PiwigoPrivacy\FrontController;
 use PiwigoPrivacy\MediaResponder;
+use PiwigoPrivacy\RequestParser;
 use PiwigoPrivacy\UrlRewriter;
 use Tester\Assert;
 
-define('IMAGES_TABLE', 'piwigo_images');
-define('CATEGORIES_TABLE', 'piwigo_categories');
-define('IMAGE_CATEGORY_TABLE', 'piwigo_image_category');
-define('IMAGE_FORMAT_TABLE', 'piwigo_image_format');
-define('PSHARE_KEYS_TABLE', 'piwigo_pshare_keys');
 define('ACCESS_GUEST', 1);
 define('ACCESS_ADMINISTRATOR', 3);
 define('EVENT_HANDLER_PRIORITY_NEUTRAL', 50);
 define('PHPWG_ROOT_PATH', './');
+
+$db = new SqlitePiwigoDb('piwigo_', '2026-12-06 12:00:00');
+$db->installGlobalFunctions();
 
 $conf = [
     'piwigo_privacy_redirect_header' => 'X-Accel-Redirect',
@@ -28,7 +31,7 @@ $conf = [
     'data_location' => '_data/',
 ];
 
-$user = ['id' => 2, 'level' => 0, 'enabled_high' => 'false'];
+$user = ['id' => 2, 'level' => 0, 'enabled_high' => 'false', 'forbidden_categories' => ''];
 $page = ['errors' => [], 'infos' => [], 'warnings' => [], 'messages' => [], 'section' => 'categories'];
 $pwg_event_handlers = [];
 $logger = new class {
@@ -51,90 +54,105 @@ function is_admin(): bool { return ($GLOBALS['user']['id'] ?? 2) === 1; }
 function is_a_guest(): bool { return ($GLOBALS['user']['id'] ?? 2) === 2; }
 function get_root_url(): string { return 'https://gallery.example.com/piwigo/'; }
 function get_absolute_root_url(bool $s = true): string { return 'https://gallery.example.com/piwigo/'; }
-function pwg_db_real_escape_string(string $s): string { return addslashes($s); }
 function add_event_handler(string $e, callable|string $f, int $p = 50): bool
 {
     $GLOBALS['pwg_event_handlers'][$e][$p][] = $f;
     return true;
 }
 function trigger_notify(string $e, mixed ...$args): void {}
+
+$adminApiKey = 'pkid-20261116-abcdef12345678901234:secretsecretsecretsecretsecretsecret1234';
+$userAuth30 = str_repeat('AuthUser99', 3);
+
 function auth_key_login(string $key, bool $byHeader = false): bool
 {
-    if ($key === 'pkid-20261116-abcdef12345678901234:secretsecretsecretsecretsecretsecret1234') {
-        $GLOBALS['user']['id'] = 1; // Admin via X-PIWIGO-API!
+    global $adminApiKey, $userAuth30;
+    if ($key === $adminApiKey) {
+        $GLOBALS['user'] = [
+            'id' => 1,
+            'level' => 8,
+            'enabled_high' => 'true',
+            'forbidden_categories' => '',
+            'need_update' => 'false',
+        ];
+        return true;
+    }
+    if ($key === $userAuth30) {
+        $GLOBALS['user'] = [
+            'id' => 5,
+            'level' => 4,
+            'enabled_high' => 'false',
+            'forbidden_categories' => '20',
+            'need_update' => 'false',
+        ];
         return true;
     }
     return false;
 }
+
 function build_user(int $uid, bool $cache = true): array
 {
-    return ['id' => $uid, 'level' => 8, 'enabled_high' => 'true'];
-}
-function get_sql_condition_FandF(array $f, ?string $p = null): string { return ''; }
-function pwg_query(string $sql): array
-{
-    if (str_contains($sql, 'INNER JOIN `' . IMAGE_FORMAT_TABLE . '`')) {
-        return [['id' => 42, 'path' => './upload/2026/11/16/secret.jpg', 'width' => 2000, 'height' => 1500, 'rotation' => 0, 'coi' => null, 'level' => 8, 'matched_format_ext' => 'dng']];
+    if ($uid === 1) {
+        return ['id' => 1, 'level' => 8, 'enabled_high' => 'true', 'forbidden_categories' => '', 'need_update' => 'false'];
     }
-    if (str_contains($sql, 'FROM `' . IMAGES_TABLE . '`')) {
-        return [['id' => 42, 'path' => './upload/2026/11/16/secret.jpg', 'width' => 2000, 'height' => 1500, 'rotation' => 0, 'coi' => null, 'level' => 8]];
+    if ($uid === 5) {
+        return ['id' => 5, 'level' => 4, 'enabled_high' => 'false', 'forbidden_categories' => '20', 'need_update' => 'false'];
     }
-    if (str_contains($sql, 'FROM `' . IMAGE_FORMAT_TABLE . '`')) {
-        return [['ext' => 'dng']];
-    }
-    return [['1' => 1]];
-}
-function pwg_db_fetch_assoc(array &$rows): array|false
-{
-    $r = array_shift($rows);
-    return $r ?? false;
+    return ['id' => $uid, 'level' => 0, 'enabled_high' => 'false', 'forbidden_categories' => '20', 'need_update' => 'false'];
 }
 
 class pwg_image
 {
-    public string $library = 'mock';
-    public static function get_library(?string $library = null, ?string $ext = null): string|false { return 'mock'; }
+    public string $library = 'gd';
+    public static function get_library(?string $library = null, ?string $ext = null): string|false { return 'gd'; }
     public static function get_rotation_angle(string $p): int { return 0; }
     public static function get_rotation_code_from_angle(int $a): int { return 0; }
     public static function get_rotation_angle_from_code(int|string $c): int { return 0; }
 }
 
-class E2EImageDouble
-{
-    public string $library = 'gd';
-    public int $w = 2000;
-    public int $h = 1500;
-    public function get_width(): int { return $this->w; }
-    public function get_height(): int { return $this->h; }
-    public function rotate(int $r): bool { return true; }
-    public function crop(int $w, int $h, int $l, int $t): bool { $this->w = $w; $this->h = $h; return true; }
-    public function resize(int $w, int $h): bool { $this->w = $w; $this->h = $h; return true; }
-    public function sharpen(float|int $s): int { return 1; }
-    public function compose(object $o, int $x, int $y, int $op): bool { return true; }
-    public function strip(): bool { return true; }
-    public function set_compression_quality(int $q): bool { return true; }
-    public function write(string $p): void { file_put_contents($p, 'DERIV'); }
-    public function destroy(): void {}
-}
-
-// Temp root for full FrontController pipeline test.
-$root = sys_get_temp_dir() . '/pwg_priv_e2e_' . bin2hex(random_bytes(4));
-mkdir($root . '/upload/2026/11/16', 0755, true);
+// Create temp root and real GD/EXIF JPEG fixtures.
+$root = create_test_temp_dir('pwg_priv_e2e_');
+mkdir($root . '/upload/2026/11/16/pwg_format', 0755, true);
 mkdir($root . '/_data/tmp', 0755, true);
-file_put_contents($root . '/upload/2026/11/16/secret.jpg', 'ORIG');
 
-register_shutdown_function(static function () use ($root): void {
-    $it = new RecursiveIteratorIterator(
-        new RecursiveDirectoryIterator($root, FilesystemIterator::SKIP_DOTS),
-        RecursiveIteratorIterator::CHILD_FIRST
-    );
-    foreach ($it as $f) {
-        $f->isDir() ? @rmdir($f->getPathname()) : @unlink($f->getPathname());
-    }
-    @rmdir($root);
-});
+$createExifJpeg = static function (string $destPath, int $w, int $h, string $markerTag): void {
+    $im = imagecreatetruecolor($w, $h);
+    $bg = imagecolorallocate($im, 32, 110, 190);
+    $fg = imagecolorallocate($im, 240, 210, 70);
+    imagefilledrectangle($im, 0, 0, $w - 1, $h - 1, $bg);
+    imagefilledrectangle($im, (int) ($w / 4), (int) ($h / 4), (int) ($w * 3 / 4), (int) ($h * 3 / 4), $fg);
+    ob_start();
+    imagejpeg($im, null, 85);
+    $raw = (string) ob_get_clean();
+    $exifPayload = "Exif\x00\x00" . $markerTag;
+    $app1 = "\xFF\xE1" . pack('n', strlen($exifPayload) + 2) . $exifPayload;
+    file_put_contents($destPath, substr($raw, 0, 2) . $app1 . substr($raw, 2));
+};
 
-// 1. Test main.inc.php & maintain.class.php load cleanly with derivative_url_style = 2 (NO error, NO SrcImageProxy!).
+$createExifJpeg($root . '/upload/2026/11/16/secret.jpg', 1200, 900, 'SecretE2EGPS_40.4168N');
+$createExifJpeg($root . '/upload/2026/11/16/small.jpg', 320, 240, 'SmallExifSecret_99');
+$createExifJpeg($root . '/upload/2026/11/16/multi.jpg', 400, 300, 'MultiCatSecret_77');
+file_put_contents($root . '/upload/2026/11/16/pwg_format/secret.dng', 'DNGDATA');
+
+// Seed real SQLite tables.
+$db->seedCategory(10, 'Allowed Album');
+$db->seedCategory(20, 'Forbidden Album');
+$db->seedCategory(30, 'Public Secondary Album');
+
+$db->seedImage(42, './upload/2026/11/16/secret.jpg', 4, 1200, 900, null, 0, null, 'secret.jpg');
+$db->linkImageCategory(42, 10);
+$db->seedFormat(42, 'dng');
+
+$db->seedImage(43, './upload/2026/11/16/small.jpg', 0, 320, 240, null, 0, null, 'small.jpg');
+$db->linkImageCategory(43, 10);
+
+$db->seedImage(44, './upload/2026/11/16/multi.jpg', 0, 400, 300, null, 0, null, 'multi.jpg');
+$db->linkImageCategories(44, [20, 30]); // In BOTH forbidden cat 20 AND allowed cat 30
+
+$pshareKey = str_repeat('KeyAlpha12', 3);
+$db->seedPshareKey($pshareKey, 42, '2026-12-07 00:00:00');
+
+// 1. main.inc.php & maintain.class.php load cleanly with derivative_url_style = 2 (NO error, NO SrcImageProxy!).
 require_once __DIR__ . '/../main.inc.php';
 require_once __DIR__ . '/../maintain.class.php';
 
@@ -146,15 +164,13 @@ Assert::true(isset($pwg_event_handlers['get_derivative_url'][30]));
 Assert::true(isset($pwg_event_handlers['get_src_image_url'][30]));
 Assert::true(isset($pwg_event_handlers['picture_pictures_data'][30]));
 
-// 2. Test UrlRewriter idempotency (fixes ARCH-02 U_ORIGINAL double rewrite) and Private Share propagation.
+// 2. UrlRewriter idempotency and Private Share propagation.
 $pluginFolder = basename(dirname(__DIR__));
 $phpCfg = Config::fromPiwigoConf(['piwigo_privacy_mode' => 'php'], $pluginFolder);
 $uOnce = UrlRewriter::modifyUrl('https://gallery.example.com/piwigo/upload/2026/11/16/a+b.jpg', 42, $phpCfg, 'https://gallery.example.com/piwigo/');
 Assert::same('https://gallery.example.com/piwigo/plugins/' . $pluginFolder . '/get.php?img_id=42&file=upload%2F2026%2F11%2F16%2Fa%2Bb.jpg', $uOnce);
-// Second invocation (picture_pictures_data after SrcImage::get_url) MUST remain identical!
 Assert::same($uOnce, UrlRewriter::modifyUrl($uOnce, 42, $phpCfg, 'https://gallery.example.com/piwigo/'));
 
-// ISM-3.3: Nginx rewriteUrls=true with custom upload_dir='./photos' is idempotent.
 $customNginxRewriteCfg = Config::fromPiwigoConf([
     'piwigo_privacy_mode' => 'nginx',
     'piwigo_privacy_rewrite_urls' => true,
@@ -164,26 +180,19 @@ $uPhotos1 = UrlRewriter::modifyUrl('https://gallery.example.com/piwigo/photos/20
 Assert::same('https://gallery.example.com/piwigo/42/photos/2026/a.jpg', $uPhotos1);
 Assert::same($uPhotos1, UrlRewriter::modifyUrl($uPhotos1, 42, $customNginxRewriteCfg, 'https://gallery.example.com/piwigo/'));
 
-// ISM-3.2: UrlRewriter -> RequestParser round-trip for ././_data/i/... and ../upload/...
 $uDotDeriv = UrlRewriter::modifyUrl('././_data/i/upload/2026/img-me.jpg', 42, $phpCfg, './');
 Assert::same('./plugins/' . $pluginFolder . '/get.php?img_id=42&file=_data%2Fi%2Fupload%2F2026%2Fimg-me.jpg', $uDotDeriv);
-$parsedDotRoundtrip = PiwigoPrivacy\RequestParser::parse([
-    'REQUEST_URI' => '/' . substr($uDotDeriv, 2),
-], $phpCfg);
+$parsedDotRoundtrip = RequestParser::parse(['REQUEST_URI' => '/' . substr($uDotDeriv, 2)], $phpCfg);
 Assert::true($parsedDotRoundtrip->isDerivativeRequest);
 Assert::same('./_data/i/upload/2026/img-me.jpg', $parsedDotRoundtrip->normalizedPath);
 
 $parentPhpCfg = Config::fromPiwigoConf(['piwigo_privacy_mode' => 'php', 'upload_dir' => '../upload'], $pluginFolder);
 $uParentOrig = UrlRewriter::modifyUrl('../upload/2026/a.jpg', 42, $parentPhpCfg, './');
-$parsedParentRoundtrip = PiwigoPrivacy\RequestParser::parse([
-    'REQUEST_URI' => '/' . substr($uParentOrig, 2),
-], $parentPhpCfg);
+$parsedParentRoundtrip = RequestParser::parse(['REQUEST_URI' => '/' . substr($uParentOrig, 2)], $parentPhpCfg);
 Assert::same('./upload/2026/a.jpg', $parsedParentRoundtrip->normalizedPath);
 
-// Theme asset with $id = null stays untouched.
 Assert::same('https://gallery.example.com/piwigo/themes/modus/icon.png', UrlRewriter::modifyUrl('https://gallery.example.com/piwigo/themes/modus/icon.png', null, $phpCfg, 'https://gallery.example.com/piwigo/'));
 
-// picture_pictures_data keeps SrcImage instance untouched (final class contract safe!).
 $srcObj = new SrcImage(['id' => 42, 'path' => './upload/2026/11/16/a.jpg']);
 $conf['piwigo_privacy_mode'] = 'php';
 unset($conf['piwigo_privacy_redirect_header']);
@@ -192,156 +201,253 @@ $picOut = pwg_privacy_plugin_replace_picture($picData);
 Assert::same($srcObj, $picOut['current']['src_image']);
 Assert::same($uOnce, $picOut['current']['element_url']);
 
-// Private Share hook appends pshare token cleanly to derivatives AND same_as_source SrcImage URLs (ISM-3.1),
-// in both Nginx and PHP modes, while leaving external CDN URLs and action.php untouched.
 $page['section'] = 'pshare';
-$page['pshare_key'] = str_repeat('KeyAlpha12', 3);
+$page['pshare_key'] = $pshareKey;
 $conf['piwigo_privacy_redirect_header'] = 'X-Accel-Redirect';
 unset($conf['piwigo_privacy_mode']);
 $pshareUrl = pwg_privacy_plugin_replace_derivative_url('https://gallery.example.com/piwigo/i.php?/upload/a-me.jpg', null, $srcObj);
-Assert::same('https://gallery.example.com/piwigo/i.php?/upload/a-me.jpg&pshare=' . $page['pshare_key'], $pshareUrl);
-Assert::same($pshareUrl, UrlRewriter::appendPshareToken($pshareUrl, $page['pshare_key']));
+Assert::same('https://gallery.example.com/piwigo/i.php?/upload/a-me.jpg&pshare=' . $pshareKey, $pshareUrl);
+Assert::same($pshareUrl, UrlRewriter::appendPshareToken($pshareUrl, $pshareKey));
 
 $pshareSrcNginx = pwg_privacy_plugin_replace_url('https://gallery.example.com/piwigo/upload/2026/11/16/a.jpg', $srcObj);
-Assert::same('https://gallery.example.com/piwigo/upload/2026/11/16/a.jpg?pshare=' . $page['pshare_key'], $pshareSrcNginx);
+Assert::same('https://gallery.example.com/piwigo/upload/2026/11/16/a.jpg?pshare=' . $pshareKey, $pshareSrcNginx);
 Assert::same('https://cdn.other.example/a.jpg', pwg_privacy_plugin_replace_url('https://cdn.other.example/a.jpg', $srcObj));
 
 $picOutPshare = pwg_privacy_plugin_replace_picture([
     'current' => ['id' => 42, 'element_url' => 'https://gallery.example.com/piwigo/upload/2026/11/16/a.jpg', 'src_image' => $srcObj],
     'action' => ['id' => 42, 'element_url' => 'https://gallery.example.com/piwigo/action.php?id=42&part=e', 'src_image' => $srcObj],
 ]);
-Assert::same('https://gallery.example.com/piwigo/upload/2026/11/16/a.jpg?pshare=' . $page['pshare_key'], $picOutPshare['current']['element_url']);
+Assert::same('https://gallery.example.com/piwigo/upload/2026/11/16/a.jpg?pshare=' . $pshareKey, $picOutPshare['current']['element_url']);
 Assert::same('https://gallery.example.com/piwigo/action.php?id=42&part=e', $picOutPshare['action']['element_url']);
 
-// 3. End-to-End FrontController with Piwigo 16 X-PIWIGO-API, session_start() -> session_write_close() lock release, and ajaxload=true!
+// 3. Real End-to-End FrontController + SqlitePiwigoDb + real GdImageAdapter (NO E2EImageDouble!).
+$runFc = static function (array $server, Config $cfg, array $userArr, ?callable $imageFactory = null, ?string $statelessAuthKey = null): FakeResponse {
+    $resp = new FakeResponse();
+    $u = $userArr;
+    $GLOBALS['user'] = $u;
+    FrontController::handle(
+        $server,
+        $cfg,
+        $u,
+        $GLOBALS['root'] . '/',
+        $resp->createResponder(),
+        'https://gallery.example.com/piwigo/',
+        $imageFactory,
+        $statelessAuthKey
+    );
+    return $resp;
+};
+
 session_save_path(sys_get_temp_dir());
 @session_start();
 Assert::same(PHP_SESSION_ACTIVE, session_status());
 
-$captured = ['status' => null, 'headers' => [], 'body' => ''];
-$responder = new MediaResponder(
-    static function (int $c) use (&$captured): void { $captured['status'] = $c; },
-    static function (string $h) use (&$captured): void { $captured['headers'][] = $h; },
-    static function (string $b) use (&$captured): void { $captured['body'] .= $b; },
-);
-
+// 3a. Authorized user (via ?auth=30-char token) generates real resized medium derivative (792x594) with EXIF stripped & closes session lock!
 $cfgNginx = Config::fromPiwigoConf($conf);
-FrontController::handle(
+$resAjax = $runFc(
     [
-        'SCRIPT_NAME' => '/piwigo/plugins/piwigo_privacy/get.php',
-        'REQUEST_URI' => '/piwigo/i.php?/upload/2026/11/16/secret-me.jpg&ajaxload=true',
-        'HTTP_X_PIWIGO_API' => 'pkid-20261116-abcdef12345678901234:secretsecretsecretsecretsecretsecret1234',
+        'SCRIPT_NAME' => '/piwigo/plugins/' . $pluginFolder . '/get.php',
+        'REQUEST_URI' => '/piwigo/i.php?/upload/2026/11/16/secret-me.jpg&ajaxload=true&auth=' . $userAuth30,
     ],
     $cfgNginx,
-    $user,
-    $root . '/',
-    $responder,
-    'https://gallery.example.com/piwigo/',
-    static fn (string $p): object => new E2EImageDouble()
+    ['id' => 2, 'level' => 0, 'enabled_high' => 'false', 'forbidden_categories' => '20'],
+    null,
+    $userAuth30
 );
-
-// Session lock MUST already be closed (ARCH-07)!
 Assert::notSame(PHP_SESSION_ACTIVE, session_status());
-Assert::same(200, $captured['status']);
-Assert::same('{"url":"https://gallery.example.com/piwigo/_data/i/upload/2026/11/16/secret-me.jpg"}', $captured['body']);
-Assert::true(is_file($root . '/_data/i/upload/2026/11/16/secret-me.jpg'));
-
-// Now serve cached derivative via Nginx X-Accel-Redirect!
-$captured2 = ['status' => null, 'headers' => [], 'body' => ''];
-$responder2 = new MediaResponder(
-    static function (int $c) use (&$captured2): void { $captured2['status'] = $c; },
-    static function (string $h) use (&$captured2): void { $captured2['headers'][] = $h; },
-    static function (string $b) use (&$captured2): void { $captured2['body'] .= $b; },
+Assert::same(200, $resAjax->status);
+Assert::same(
+    '{"url":"https://gallery.example.com/piwigo/_data/i/upload/2026/11/16/secret-me.jpg?auth=' . $userAuth30 . '"}',
+    $resAjax->body
 );
-FrontController::handle(
+$derivFile = $root . '/_data/i/upload/2026/11/16/secret-me.jpg';
+Assert::true(is_file($derivFile));
+$derivInfo = getimagesize($derivFile);
+Assert::type('array', $derivInfo);
+Assert::same(792, $derivInfo[0]);
+Assert::same(594, $derivInfo[1]);
+Assert::same(IMAGETYPE_JPEG, $derivInfo[2]);
+Assert::notContains('SecretE2EGPS_40.4168N', (string) file_get_contents($derivFile));
+
+// 3b. Authorized user fetches cached derivative via Nginx X-Accel-Redirect
+$resCachedNginx = $runFc(
     [
-        'SCRIPT_NAME' => '/piwigo/plugins/piwigo_privacy/get.php',
+        'SCRIPT_NAME' => '/piwigo/plugins/' . $pluginFolder . '/get.php',
         'REQUEST_URI' => '/piwigo/_data/i/upload/2026/11/16/secret-me.jpg',
-        'HTTP_X_PIWIGO_API' => 'pkid-20261116-abcdef12345678901234:secretsecretsecretsecretsecretsecret1234',
+        'HTTP_X_PIWIGO_API' => $adminApiKey,
     ],
     $cfgNginx,
-    $user,
-    $root . '/',
-    $responder2,
-    'https://gallery.example.com/piwigo/',
-    static fn (string $p): object => new E2EImageDouble()
+    ['id' => 2, 'level' => 0, 'enabled_high' => 'false']
 );
-Assert::contains('X-Accel-Redirect: /_pwg_priv/_data/i/upload/2026/11/16/secret-me.jpg', $captured2['headers']);
+Assert::same('/_pwg_priv/_data/i/upload/2026/11/16/secret-me.jpg', $resCachedNginx->getHeader('X-Accel-Redirect'));
 
-// ISM-3.3: Dot-prefixed data_location (./.pwg_data/) preserves leading dot in ajaxload JSON URL!
+// 3c. Full PHP-streaming EXIF-stripping pipeline for non-HD user vs unmodified raw bytes for HD admin
+$phpStripCfg = Config::fromPiwigoConf([
+    'piwigo_privacy_mode' => 'php',
+    'piwigo_privacy_strip_metadata' => true,
+    'picture_ext' => ['jpg', 'png', 'webp'],
+    'file_ext' => ['jpg', 'png', 'webp'],
+    'data_location' => '_data/',
+], $pluginFolder);
+
+$smallUser = ['id' => 5, 'level' => 4, 'enabled_high' => 'false', 'forbidden_categories' => '20', 'need_update' => 'false'];
+$rewrittenSmallUrl = UrlRewriter::modifyUrl('https://gallery.example.com/piwigo/upload/2026/11/16/small.jpg', 43, $phpStripCfg, 'https://gallery.example.com/piwigo/');
+$smallUriPathQuery = (string) parse_url($rewrittenSmallUrl, PHP_URL_PATH) . '?' . (string) parse_url($rewrittenSmallUrl, PHP_URL_QUERY);
+
+$resSmallStripped = $runFc(
+    [
+        'SCRIPT_NAME' => '/piwigo/plugins/' . $pluginFolder . '/get.php',
+        'REQUEST_URI' => $smallUriPathQuery,
+    ],
+    $phpStripCfg,
+    $smallUser
+);
+Assert::same(200, $resSmallStripped->status);
+$smallSize = getimagesizefromstring($resSmallStripped->body);
+Assert::type('array', $smallSize);
+Assert::same(320, $smallSize[0]);
+Assert::same(240, $smallSize[1]);
+Assert::notContains('SmallExifSecret_99', $resSmallStripped->body);
+
+$resSmallAdmin = $runFc(
+    [
+        'SCRIPT_NAME' => '/piwigo/plugins/' . $pluginFolder . '/get.php',
+        'REQUEST_URI' => $smallUriPathQuery,
+    ],
+    $phpStripCfg,
+    ['id' => 1, 'level' => 8, 'enabled_high' => 'true', 'forbidden_categories' => '']
+);
+Assert::same(200, $resSmallAdmin->status);
+Assert::contains('SmallExifSecret_99', $resSmallAdmin->body);
+
+// 4. Real SQLite ACL denials & multi-category allowance:
+// 4a. Guest denied 401 when guest_access=false
+$guestDeniedCfg = Config::fromPiwigoConf([
+    'piwigo_privacy_mode' => 'php',
+    'guest_access' => false,
+    'picture_ext' => ['jpg', 'png', 'webp'],
+    'file_ext' => ['jpg', 'png', 'webp'],
+], $pluginFolder);
+$resGuestDenied = $runFc(
+    ['REQUEST_URI' => '/upload/2026/11/16/small.jpg'],
+    $guestDeniedCfg,
+    ['id' => 2, 'level' => 0, 'enabled_high' => 'false', 'forbidden_categories' => '']
+);
+Assert::same(401, $resGuestDenied->status);
+
+// 4b. Privacy-level denial: user level 2 < image level 4 -> 403
+$resLevelDenied = $runFc(
+    ['REQUEST_URI' => '/i.php?/upload/2026/11/16/secret-me.jpg'],
+    $phpStripCfg,
+    ['id' => 7, 'level' => 2, 'enabled_high' => 'false', 'forbidden_categories' => '']
+);
+Assert::same(403, $resLevelDenied->status);
+
+// 4c. Forbidden-category denial: user with forbidden_categories='10' cannot access image in category 10 -> 403
+$resCatDenied = $runFc(
+    ['REQUEST_URI' => '/upload/2026/11/16/small.jpg'],
+    $phpStripCfg,
+    ['id' => 8, 'level' => 8, 'enabled_high' => 'false', 'forbidden_categories' => '10']
+);
+Assert::same(403, $resCatDenied->status);
+
+// 4d. Multi-category allowance: image 44 in BOTH forbidden cat 20 AND allowed cat 30 -> allowed for user with forbidden_categories='20'!
+$resMultiAllowed = $runFc(
+    ['REQUEST_URI' => '/upload/2026/11/16/multi.jpg'],
+    $phpStripCfg,
+    $smallUser
+);
+Assert::same(200, $resMultiAllowed->status);
+$multiSize = getimagesizefromstring($resMultiAllowed->body);
+Assert::type('array', $multiSize);
+Assert::same(400, $multiSize[0]);
+Assert::same(300, $multiSize[1]);
+Assert::notContains('MultiCatSecret_77', $resMultiAllowed->body);
+
+// 5. Real pshare token flow (valid -> real thumbnail JPEG; expired at expire_on <= NOW() -> 401)
+// Full pipeline: UrlRewriter::transformGalleryUrl -> RequestParser -> Authenticator -> AccessVerifier -> DerivativeGenerator -> MediaResponder
+$sqUrl = UrlRewriter::transformGalleryUrl(
+    'https://gallery.example.com/piwigo/i.php?/upload/2026/11/16/secret-sq.jpg',
+    42,
+    $phpStripCfg,
+    'https://gallery.example.com/piwigo/',
+    'https://gallery.example.com/piwigo/',
+    $pshareKey,
+    null
+);
+$sqPathQuery = (string) parse_url($sqUrl, PHP_URL_PATH) . '?' . (string) parse_url($sqUrl, PHP_URL_QUERY);
+$resPshareValid = $runFc(
+    [
+        'SCRIPT_NAME' => '/piwigo/plugins/' . $pluginFolder . '/get.php',
+        'REQUEST_URI' => $sqPathQuery,
+    ],
+    $phpStripCfg,
+    ['id' => 2, 'level' => 0, 'enabled_high' => 'false', 'forbidden_categories' => '']
+);
+Assert::same(200, $resPshareValid->status);
+$sqSize = getimagesizefromstring($resPshareValid->body);
+Assert::type('array', $sqSize);
+Assert::same(120, $sqSize[0]);
+Assert::same(120, $sqSize[1]);
+Assert::notContains('SecretE2EGPS_40.4168N', $resPshareValid->body);
+
+// Advance simulated DB clock to exact expire_on timestamp -> expire_on > NOW() is FALSE -> 401!
+$db->setNow('2026-12-07 00:00:00');
+$resPshareExpired = $runFc(
+    [
+        'SCRIPT_NAME' => '/piwigo/plugins/' . $pluginFolder . '/get.php',
+        'REQUEST_URI' => $sqPathQuery,
+    ],
+    $phpStripCfg,
+    ['id' => 2, 'level' => 0, 'enabled_high' => 'false', 'forbidden_categories' => '']
+);
+Assert::same(401, $resPshareExpired->status);
+
+// 6. ISM-3.3: Dot-prefixed data_location (./.pwg_data/) preserves leading dot in ajaxload JSON URL!
 $dotDataCfg = Config::fromPiwigoConf([
     'piwigo_privacy_redirect_header' => 'X-Accel-Redirect',
     'data_location' => './.pwg_data/',
     'picture_ext' => ['jpg', 'png', 'webp'],
     'file_ext' => ['jpg', 'png', 'webp'],
 ]);
-// Override PWG_DERIVATIVE_DIR note: Config uses constant if defined, so use non-constant test via FrontController when PWG_DERIVATIVE_DIR wasn't defined -> PWG_DERIVATIVE_DIR isn't defined in this file!
-$capturedDot = ['status' => null, 'headers' => [], 'body' => ''];
-FrontController::handle(
+$resDot = $runFc(
     [
         'SCRIPT_NAME' => '/piwigo/plugins/piwigo_privacy/get.php',
         'REQUEST_URI' => '/piwigo/i.php?/upload/2026/11/16/secret-me.jpg&ajaxload=true',
-        'HTTP_X_PIWIGO_API' => 'pkid-20261116-abcdef12345678901234:secretsecretsecretsecretsecretsecret1234',
+        'HTTP_X_PIWIGO_API' => $adminApiKey,
     ],
     $dotDataCfg,
-    $user,
-    $root . '/',
-    new MediaResponder(
-        static function (int $c) use (&$capturedDot): void { $capturedDot['status'] = $c; },
-        static function (string $h) use (&$capturedDot): void { $capturedDot['headers'][] = $h; },
-        static function (string $b) use (&$capturedDot): void { $capturedDot['body'] .= $b; },
-    ),
-    'https://gallery.example.com/piwigo/',
-    static fn (string $p): object => new E2EImageDouble()
+    ['id' => 2, 'level' => 0, 'enabled_high' => 'false']
 );
-Assert::same('{"url":"https://gallery.example.com/piwigo/.pwg_data/i/upload/2026/11/16/secret-me.jpg"}', $capturedDot['body']);
+Assert::same('{"url":"https://gallery.example.com/piwigo/.pwg_data/i/upload/2026/11/16/secret-me.jpg"}', $resDot->body);
 
-// ISM-4.4: Unexpected RuntimeException from image backend returns clean 500 with no-store headers.
-$capturedErr = ['status' => null, 'headers' => [], 'body' => ''];
-FrontController::handle(
+// 7. ISM-4.4: Unexpected RuntimeException from image backend returns clean 500 with no-store headers.
+$resErr = $runFc(
     [
         'SCRIPT_NAME' => '/piwigo/plugins/piwigo_privacy/get.php',
         'REQUEST_URI' => '/piwigo/i.php?/upload/2026/11/16/secret-th.jpg',
-        'HTTP_X_PIWIGO_API' => 'pkid-20261116-abcdef12345678901234:secretsecretsecretsecretsecretsecret1234',
+        'HTTP_X_PIWIGO_API' => $adminApiKey,
     ],
     $cfgNginx,
-    $user,
-    $root . '/',
-    new MediaResponder(
-        static function (int $c) use (&$capturedErr): void { $capturedErr['status'] = $c; },
-        static function (string $h) use (&$capturedErr): void { $capturedErr['headers'][] = $h; },
-        static function (string $b) use (&$capturedErr): void { $capturedErr['body'] .= $b; },
-    ),
-    'https://gallery.example.com/piwigo/',
+    ['id' => 2, 'level' => 0, 'enabled_high' => 'false'],
     static function (string $p): object { throw new \RuntimeException('Imagick corrupt JPEG'); }
 );
-Assert::same(500, $capturedErr['status']);
-Assert::same('Internal Server Error', $capturedErr['body']);
-Assert::contains('Cache-Control: private, no-store, no-cache, must-revalidate', $capturedErr['headers']);
+Assert::same(500, $resErr->status);
+Assert::same('Internal Server Error', $resErr->body);
+Assert::contains('Cache-Control: private, no-store, no-cache, must-revalidate', $resErr->headers);
 
-// 4. Invalid X-PIWIGO-API fails closed with 401!
-$user = ['id' => 2, 'level' => 0, 'enabled_high' => 'false'];
-$capturedBadKey = ['status' => null, 'headers' => [], 'body' => ''];
-FrontController::handle(
+// 8. Invalid X-PIWIGO-API fails closed with 401!
+$resBadKey = $runFc(
     [
         'REQUEST_URI' => '/upload/2026/11/16/secret.jpg',
         'HTTP_X_PIWIGO_API' => 'pkid-invalid:wrong',
     ],
     $cfgNginx,
-    $user,
-    $root . '/',
-    new MediaResponder(
-        static function (int $c) use (&$capturedBadKey): void { $capturedBadKey['status'] = $c; },
-        static function (string $h) use (&$capturedBadKey): void { $capturedBadKey['headers'][] = $h; },
-        static function (string $b) use (&$capturedBadKey): void { $capturedBadKey['body'] .= $b; },
-    ),
-    'https://gallery.example.com/piwigo/',
+    ['id' => 2, 'level' => 0, 'enabled_high' => 'false']
 );
-Assert::same(401, $capturedBadKey['status']);
+Assert::same(401, $resBadKey->status);
 
-// 5. ISM-5.1: FrontController serves KIND_FORMAT (.dng) using format_ext even when absent from file_ext!
-mkdir($root . '/upload/2026/11/16/pwg_format', 0755, true);
-file_put_contents($root . '/upload/2026/11/16/pwg_format/secret.dng', 'DNGDATA');
+// 9. ISM-5.1: FrontController serves KIND_FORMAT (.dng) using format_ext even when absent from file_ext!
 $fmtCfg = Config::fromPiwigoConf([
     'piwigo_privacy_redirect_header' => 'X-Accel-Redirect',
     'enable_formats' => true,
@@ -349,27 +455,17 @@ $fmtCfg = Config::fromPiwigoConf([
     'file_ext' => ['jpg', 'png', 'webp'],
     'format_ext' => ['dng'],
 ]);
-$adminUser = ['id' => 1, 'level' => 8, 'enabled_high' => 'true'];
-$GLOBALS['user'] = $adminUser;
-$capturedFmt = ['status' => null, 'headers' => [], 'body' => ''];
-FrontController::handle(
+$resFmt = $runFc(
     [
         'REQUEST_URI' => '/upload/2026/11/16/pwg_format/secret.dng',
-        'HTTP_X_PIWIGO_API' => 'pkid-20261116-abcdef12345678901234:secretsecretsecretsecretsecretsecret1234',
+        'HTTP_X_PIWIGO_API' => $adminApiKey,
     ],
     $fmtCfg,
-    $adminUser,
-    $root . '/',
-    new MediaResponder(
-        static function (int $c) use (&$capturedFmt): void { $capturedFmt['status'] = $c; },
-        static function (string $h) use (&$capturedFmt): void { $capturedFmt['headers'][] = $h; },
-        static function (string $b) use (&$capturedFmt): void { $capturedFmt['body'] .= $b; },
-    ),
-    'https://gallery.example.com/piwigo/',
+    ['id' => 1, 'level' => 8, 'enabled_high' => 'true']
 );
-Assert::contains('X-Accel-Redirect: /_pwg_priv/upload/2026/11/16/pwg_format/secret.dng', $capturedFmt['headers']);
+Assert::same('/_pwg_priv/upload/2026/11/16/pwg_format/secret.dng', $resFmt->getHeader('X-Accel-Redirect'));
 
-// 6. ISM-5.2, SEC-001, SEC-002: pwg_privacy_harden_action_download() enforces enabled_high, cold-cache fail-closed,
+// 10. ISM-5.2, SEC-001, SEC-002: pwg_privacy_harden_action_download() enforces enabled_high, cold-cache fail-closed,
 // and symlink containment exit WITHOUT falling through to core action.php ("LEAKED" must NEVER appear).
 $mainIncPath = realpath(__DIR__ . '/../main.inc.php');
 $runE2eSub = static function (string $snippet): string {
@@ -378,6 +474,7 @@ $runE2eSub = static function (string $snippet): string {
     file_put_contents($script, "<?php\n" . $snippet);
     try {
         $cmd = [PHP_BINARY];
+        $env = $_ENV;
         $covOut = getenv('PWG_COV_OUT_DIR');
         $covPrepend = getenv('PWG_COV_PREPEND');
         if (is_string($covOut) && $covOut !== '' && is_string($covPrepend) && is_file($covPrepend)) {
@@ -387,9 +484,11 @@ $runE2eSub = static function (string $snippet): string {
             $cmd[] = 'pcov.directory=' . realpath(__DIR__ . '/..');
             $cmd[] = '-d';
             $cmd[] = 'auto_prepend_file=' . $covPrepend;
+            $env['PWG_COV_OUT_DIR'] = $covOut;
+            $env['PWG_COV_PREPEND'] = $covPrepend;
         }
         $cmd[] = $script;
-        $proc = proc_open($cmd, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, null, $_ENV);
+        $proc = proc_open($cmd, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, null, $env);
         Assert::type('resource', $proc);
         $out = (string) stream_get_contents($pipes[1]);
         $err = (string) stream_get_contents($pipes[2]);
@@ -439,4 +538,3 @@ $symSnippet = 'define("PHPWG_ROOT_PATH",' . var_export($root . '/', true) . '); 
 $symOut = $runE2eSub($symSnippet);
 @unlink($outsideFile);
 Assert::same('Forbidden', $symOut);
-
