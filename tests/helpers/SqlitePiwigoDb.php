@@ -483,19 +483,43 @@ final class SqlitePiwigoDb
             $s = (string) $subject;
             $esc = $escape === null ? '' : (string) $escape;
 
-            $regex = '';
-            $len = strlen($p);
-            for ($i = 0; $i < $len; $i++) {
-                $ch = $p[$i];
-                if ($esc !== '' && $ch === $esc && $i + 1 < $len) {
-                    $regex .= preg_quote($p[++$i], '/');
-                } elseif ($ch === '%') {
-                    $regex .= '.*';
-                } elseif ($ch === '_') {
-                    $regex .= '.';
-                } else {
-                    $regex .= preg_quote($ch, '/');
-                }
+            if ($esc !== '') {
+                $regex = (string) preg_replace_callback(
+                    '/' . preg_quote($esc, '/') . '(.)|(%)|(_)|(.)/s',
+                    static function (array $m): string {
+                        if ($m[1] !== null) {
+                            return preg_quote($m[1], '/');
+                        }
+                        if ($m[2] !== null) {
+                            return '.*';
+                        }
+                        if ($m[3] !== null) {
+                            return '.';
+                        }
+                        return preg_quote((string) $m[4], '/');
+                    },
+                    $p,
+                    -1,
+                    $count,
+                    PREG_UNMATCHED_AS_NULL
+                );
+            } else {
+                $regex = (string) preg_replace_callback(
+                    '/(%)|(_)|(.)/s',
+                    static function (array $m): string {
+                        if ($m[1] !== null) {
+                            return '.*';
+                        }
+                        if ($m[2] !== null) {
+                            return '.';
+                        }
+                        return preg_quote((string) $m[3], '/');
+                    },
+                    $p,
+                    -1,
+                    $count,
+                    PREG_UNMATCHED_AS_NULL
+                );
             }
 
             $matched = @preg_match('/^' . $regex . '$/siu', $s);
@@ -575,71 +599,37 @@ final class SqlitePiwigoDb
      */
     private function translateMysqlSql(string $sql): string
     {
-        $out = '';
-        $len = strlen($sql);
-        $inString = false;
-        $inBacktick = false;
-
-        for ($i = 0; $i < $len; $i++) {
-            $ch = $sql[$i];
-
-            if ($inBacktick) {
-                $out .= $ch;
-                if ($ch === '`') {
-                    if ($i + 1 < $len && $sql[$i + 1] === '`') {
-                        $out .= '`';
-                        $i++;
-                    } else {
-                        $inBacktick = false;
-                    }
+        $translated = preg_replace_callback(
+            '/`(?:``|[^`])*`|\'(?:\\\\.|\'\'|[^\'\\\\])*\'/s',
+            static function (array $m): string {
+                $token = $m[0];
+                if ($token[0] === '`') {
+                    return $token;
                 }
-                continue;
-            }
+                $inner = substr($token, 1, -1);
+                $converted = (string) preg_replace_callback(
+                    '/\\\\(.)/s',
+                    static fn (array $esc): string => match ($esc[1]) {
+                        '\'' => '\'\'',
+                        '\\' => '\\',
+                        '"' => '"',
+                        'n' => "\n",
+                        'r' => "\r",
+                        't' => "\t",
+                        '0' => "\0",
+                        'Z' => "\x1a",
+                        'b' => "\x08",
+                        '%', '_' => '\\' . $esc[1],
+                        default => $esc[1],
+                    },
+                    $inner
+                );
+                return '\'' . $converted . '\'';
+            },
+            $sql
+        );
 
-            if (!$inString) {
-                if ($ch === '\'') {
-                    $inString = true;
-                } elseif ($ch === '`') {
-                    $inBacktick = true;
-                }
-                $out .= $ch;
-                continue;
-            }
-
-            // Inside single-quoted string literal
-            if ($ch === '\'') {
-                if ($i + 1 < $len && $sql[$i + 1] === '\'') {
-                    $out .= '\'\'';
-                    $i++;
-                } else {
-                    $inString = false;
-                    $out .= '\'';
-                }
-                continue;
-            }
-
-            if ($ch === '\\' && $i + 1 < $len) {
-                $next = $sql[++$i];
-                $out .= match ($next) {
-                    '\'' => '\'\'',
-                    '\\' => '\\',
-                    '"' => '"',
-                    'n' => "\n",
-                    'r' => "\r",
-                    't' => "\t",
-                    '0' => "\0",
-                    'Z' => "\x1a",
-                    'b' => "\x08",
-                    '%', '_' => '\\' . $next,
-                    default => $next,
-                };
-                continue;
-            }
-
-            $out .= $ch;
-        }
-
-        return $out;
+        return is_string($translated) ? $translated : $sql;
     }
 
     /**

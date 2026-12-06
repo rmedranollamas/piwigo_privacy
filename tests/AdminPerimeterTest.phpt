@@ -371,95 +371,37 @@ Assert::type('string', $nginxConf);
  * @return array{serverDirectives: list<string>, locations: list<array{modifier: string, pattern: string, directives: list<string>, nested: list<array{modifier: string, pattern: string, directives: list<string>}>}>}
  */
 $parseNginxServer = static function (string $conf): array {
-    // Strip comments outside single/double quotes
-    $stripped = '';
-    $len = strlen($conf);
-    $quote = null;
-    for ($i = 0; $i < $len; $i++) {
-        $ch = $conf[$i];
-        if ($quote !== null) {
-            $stripped .= $ch;
-            if ($ch === '\\' && $i + 1 < $len) {
-                $stripped .= $conf[++$i];
-            } elseif ($ch === $quote) {
-                $quote = null;
-            }
-            continue;
-        }
-        if ($ch === '"' || $ch === '\'') {
-            $quote = $ch;
-            $stripped .= $ch;
-            continue;
-        }
-        if ($ch === '#') {
-            while ($i < $len && $conf[$i] !== "\n") {
-                $i++;
-            }
-            $stripped .= "\n";
-            continue;
-        }
-        $stripped .= $ch;
-    }
+    // Strip comments outside single/double quotes (regex tokenizer avoids PHP 8.2 JIT 1235 loop OSR bug)
+    $stripped = (string) preg_replace_callback(
+        '/"(?:\\\\.|[^"\\\\])*"|\'(?:\\\\.|[^\'\\\\])*\'|#[^\n]*/s',
+        static fn (array $m): string => $m[0][0] === '#' ? '' : $m[0],
+        $conf
+    );
 
-    // Find top-level server { ... }
-    $srvPos = strpos($stripped, 'server');
-    Assert::notSame(false, $srvPos);
-    $braceStart = strpos($stripped, '{', (int) $srvPos);
-    Assert::notSame(false, $braceStart);
+    // Tokenize into quoted strings, structural punctuation ({, }, ;), and non-delimiter spans
+    preg_match_all('/"(?:\\\\.|[^"\\\\])*"|\'(?:\\\\.|[^\'\\\\])*\'|[{};]|[^"\'{};]+/s', $stripped, $tokMatches);
+    /** @var list<string> $tokens */
+    $tokens = $tokMatches[0];
+    $tokCount = count($tokens);
 
-    $readBlock = static function (string $src, int $openBracePos): array {
-        $depth = 0;
-        $q = null;
-        $n = strlen($src);
-        for ($i = $openBracePos; $i < $n; $i++) {
-            $c = $src[$i];
-            if ($q !== null) {
-                if ($c === '\\' && $i + 1 < $n) {
-                    $i++;
-                } elseif ($c === $q) {
-                    $q = null;
-                }
-                continue;
-            }
-            if ($c === '"' || $c === '\'') {
-                $q = $c;
-            } elseif ($c === '{') {
-                $depth++;
-            } elseif ($c === '}') {
-                $depth--;
-                if ($depth === 0) {
-                    return [substr($src, $openBracePos + 1, $i - $openBracePos - 1), $i + 1];
-                }
-            }
-        }
-        throw new \RuntimeException('Unclosed Nginx block');
-    };
-
-    [$serverBody] = $readBlock($stripped, (int) $braceStart);
-
-    $parseDirectivesAndLocations = static function (string $body) use (&$readBlock, &$parseDirectivesAndLocations): array {
+    $parseBlock = static function (int $startIdx, bool $expectClose) use ($tokens, $tokCount, &$parseBlock): array {
         $directives = [];
         $locations = [];
         $buf = '';
-        $q = null;
-        $n = strlen($body);
-        for ($i = 0; $i < $n; $i++) {
-            $c = $body[$i];
-            if ($q !== null) {
-                $buf .= $c;
-                if ($c === '\\' && $i + 1 < $n) {
-                    $buf .= $body[++$i];
-                } elseif ($c === $q) {
-                    $q = null;
+        $idx = $startIdx;
+
+        while ($idx < $tokCount) {
+            $tok = $tokens[$idx];
+            $idx++;
+
+            if ($tok === '}') {
+                if ($expectClose) {
+                    return ['directives' => $directives, 'locations' => $locations, 'nextIdx' => $idx];
                 }
                 continue;
             }
-            if ($c === '"' || $c === '\'') {
-                $q = $c;
-                $buf .= $c;
-                continue;
-            }
-            if ($c === ';') {
+
+            if ($tok === ';') {
                 $norm = trim((string) preg_replace('/\s+/', ' ', $buf));
                 if ($norm !== '') {
                     $directives[] = $norm;
@@ -467,32 +409,40 @@ $parseNginxServer = static function (string $conf): array {
                 $buf = '';
                 continue;
             }
-            if ($c === '{') {
+
+            if ($tok === '{') {
                 $header = trim((string) preg_replace('/\s+/', ' ', $buf));
                 $buf = '';
-                [$innerBody, $nextPos] = $readBlock($body, $i);
-                $i = $nextPos - 1;
+                $inner = $parseBlock($idx, true);
+                $idx = $inner['nextIdx'];
                 if (preg_match('/^location\s+(?:(=|\^~|~\*|~)\s+)?(.+)$/', $header, $lm) === 1) {
-                    $innerParsed = $parseDirectivesAndLocations($innerBody);
                     $locations[] = [
                         'modifier' => $lm[1] !== '' ? $lm[1] : '',
                         'pattern' => $lm[2],
-                        'directives' => $innerParsed['directives'],
-                        'nested' => $innerParsed['locations'],
+                        'directives' => $inner['directives'],
+                        'nested' => $inner['locations'],
                     ];
+                } elseif ($header === 'server') {
+                    return ['directives' => $inner['directives'], 'locations' => $inner['locations'], 'nextIdx' => $idx];
                 } else {
                     // e.g. limit_except GET HEAD { deny all; }
-                    $innerNorm = trim((string) preg_replace('/\s+/', ' ', $innerBody));
+                    $innerNorm = trim(implode('; ', $inner['directives']) . ($inner['directives'] !== [] ? ';' : ''));
                     $directives[] = $header . ' { ' . $innerNorm . ' }';
                 }
                 continue;
             }
-            $buf .= $c;
+
+            $buf .= $tok;
         }
-        return ['directives' => $directives, 'locations' => $locations];
+
+        if ($expectClose) {
+            throw new \RuntimeException('Unclosed Nginx block');
+        }
+
+        return ['directives' => $directives, 'locations' => $locations, 'nextIdx' => $idx];
     };
 
-    $parsed = $parseDirectivesAndLocations($serverBody);
+    $parsed = $parseBlock(0, false);
     return ['serverDirectives' => $parsed['directives'], 'locations' => $parsed['locations']];
 };
 
