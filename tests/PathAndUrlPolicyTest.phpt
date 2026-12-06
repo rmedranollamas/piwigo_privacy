@@ -170,5 +170,53 @@ Assert::same(
     PathAndUrlPolicy::splitGalleryUrl('https://gallery.tld/upload/a.jpg', './', 'http://:80/')
 );
 
+// 7. Additional containment, encoding, and URL boundary edge cases
+Assert::exception(
+    static fn () => PathAndUrlPolicy::assertRealFileContained($root . '/upload/2026', [$root . '/upload']),
+    HttpException::class,
+    '%a?%not found%a?%',
+    404
+);
+Assert::exception(
+    static fn () => PathAndUrlPolicy::assertRealFileContained($validFile, [$root . '/nonexistent_base']),
+    HttpException::class,
+    '%a?%escapes%a?%',
+    403
+);
+Assert::same(
+    $realValid,
+    PathAndUrlPolicy::assertRealFileContained($validFile, [$root . '/nonexistent_base', $root . '/upload'])
+);
+Assert::exception(
+    static fn () => PathAndUrlPolicy::encodePathSegments('upload/./a.jpg'),
+    HttpException::class,
+    '%a?%Forbidden path segment%a?%',
+    400
+);
+Assert::same('upload/a%00b.jpg', PathAndUrlPolicy::encodePathSegments("upload/a\0b.jpg"));
+Assert::same(
+    'upload/caf%C3%A9/a%3Fb%26c.jpg',
+    PathAndUrlPolicy::encodePathSegments('upload/café/a?b&c.jpg')
+);
+Assert::same(
+    'https://gallery.tld/a.jpg?pshare=123#',
+    PathAndUrlPolicy::withPreservedFragment('https://gallery.tld/a.jpg#', static fn (string $u): string => $u . '?pshare=123')
+);
 
-
+// Explicit wrong-scheme default ports (:80 on https://, :443 on http://) are external
+Assert::same(
+    [null, 'https://gallery.tld:80/upload/a.jpg'],
+    PathAndUrlPolicy::splitGalleryUrl('https://gallery.tld:80/upload/a.jpg', './', 'https://gallery.tld/')
+);
+Assert::same(
+    [null, 'http://gallery.tld:443/upload/a.jpg'],
+    PathAndUrlPolicy::splitGalleryUrl('http://gallery.tld:443/upload/a.jpg', './', 'http://gallery.tld/')
+);
+Assert::same(
+    [null, 'ftp://gallery.tld/upload/a.jpg'],
+    PathAndUrlPolicy::splitGalleryUrl('ftp://gallery.tld/upload/a.jpg', './', 'https://gallery.tld/')
+);
+Assert::same(
+    ['HTTPS://GALLERY.TLD/piwigo/', 'upload/a.jpg'],
+    PathAndUrlPolicy::splitGalleryUrl('HTTPS://GALLERY.TLD/piwigo/upload/a.jpg', './', 'https://gallery.tld/piwigo')
+);

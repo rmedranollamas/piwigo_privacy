@@ -31,10 +31,13 @@ touch($tmpPiwigo . '/_data/i/upload/2026/11/sample-me.jpg', 1700000010);
 
 $mockCommon = <<<'PHP'
 <?php
-// SEC-011 canary: POST requests MUST be rejected with 405 BEFORE common.inc.php is ever included!
-if (isset($_SERVER['REQUEST_METHOD']) && strtoupper((string) $_SERVER['REQUEST_METHOD']) === 'POST') {
-    fwrite(STDERR, 'FAIL:POST_REACHED_COMMON');
-    exit(98);
+// SEC-011 canary: non-GET/HEAD requests MUST be rejected with 405 BEFORE common.inc.php is ever included!
+if (isset($_SERVER['REQUEST_METHOD'])) {
+    $mCanary = strtoupper(trim((string) $_SERVER['REQUEST_METHOD']));
+    if ($mCanary !== '' && $mCanary !== 'GET' && $mCanary !== 'HEAD') {
+        fwrite(STDERR, 'FAIL:DISALLOWED_METHOD_REACHED_COMMON:' . $mCanary);
+        exit(98);
+    }
 }
 // SEC-011: Verify get.php scrubbed $_GET/$_POST/$_REQUEST and non-string/lang $_COOKIE BEFORE common.inc.php.
 if (!empty($_ENV['ASSERT_SCRUBBED'])) {
@@ -209,6 +212,7 @@ register_shutdown_function(static function () use ($tmpPiwigo, $symlinkedPluginT
     @unlink($tmpPiwigo . '/plugins/piwigo_privacy/main.inc.php');
     @unlink($tmpPiwigo . '/plugins/piwigo_privacy/scrub_wrapper.php');
     @unlink($tmpPiwigo . '/plugins/piwigo_privacy/auth_wrapper.php');
+    @unlink($tmpPiwigo . '/plugins/piwigo_privacy/nonremovable_ob_wrapper.php');
     @rmdir($tmpPiwigo . '/plugins/piwigo_privacy');
     @rmdir($tmpPiwigo . '/plugins');
     @unlink($tmpPiwigo . '/upload/2026/11/sample.jpg');
@@ -228,6 +232,7 @@ $runGet = static function (array $envOverrides, ?string $cwd = null, ?string $sc
     $cmd = [PHP_BINARY, '-d', 'variables_order=EGPCS', '-d', 'display_errors=stderr'];
     $covOut = getenv('PWG_COV_OUT_DIR');
     $covPrepend = getenv('PWG_COV_PREPEND');
+    $childEnv = array_merge($_ENV, $envOverrides);
     if (is_string($covOut) && $covOut !== '' && is_string($covPrepend) && is_file($covPrepend)) {
         $cmd[] = '-d';
         $cmd[] = 'pcov.enabled=1';
@@ -235,6 +240,8 @@ $runGet = static function (array $envOverrides, ?string $cwd = null, ?string $sc
         $cmd[] = 'pcov.directory=' . realpath(__DIR__ . '/..');
         $cmd[] = '-d';
         $cmd[] = 'auto_prepend_file=' . $covPrepend;
+        $childEnv['PWG_COV_OUT_DIR'] = $covOut;
+        $childEnv['PWG_COV_PREPEND'] = $covPrepend;
     }
     $cmd[] = $scriptPath ?? 'get.php';
     $proc = proc_open(
@@ -242,7 +249,7 @@ $runGet = static function (array $envOverrides, ?string $cwd = null, ?string $sc
         [1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
         $pipes,
         $pluginGetDir,
-        array_merge($_ENV, $envOverrides)
+        $childEnv
     );
     Assert::type('resource', $proc);
     $stdout = stream_get_contents($pipes[1]);
@@ -447,3 +454,90 @@ $resNullUser = $runGet([
 Assert::same(0, $resNullUser['code'], $resNullUser['stderr']);
 Assert::same('', $resNullUser['stderr']);
 Assert::same('Access Denied', $resNullUser['stdout']);
+
+// 13. Non-array $user when plugin is inactive (user_init did not run) still normalizes $user = [] cleanly in get.php L91.
+$resNullUserInactive = $runGet([
+    'REQUEST_URI' => '/upload/2026/11/sample.jpg',
+    'SCRIPT_NAME' => '/plugins/piwigo_privacy/get.php',
+    'SCRIPT_FILENAME' => $scriptFilename,
+    'MOCK_NON_ARRAY_USER' => '1',
+    'MOCK_PLUGIN_INACTIVE' => '1',
+    'MOCK_ROOT_URL_NO_PATH' => '1',
+]);
+Assert::same(0, $resNullUserInactive['code'], $resNullUserInactive['stderr']);
+Assert::same('', $resNullUserInactive['stderr']);
+Assert::same('Service Unavailable', $resNullUserInactive['stdout']);
+
+// 14. PUT / DELETE / lowercase / whitespace-padded REQUEST_METHOD normalization before common.inc.php.
+foreach (['PUT', 'DELETE', 'post', '  put  ', "\tdelete\n"] as $disallowedMethod) {
+    $resDisallowed = $runGet([
+        'REQUEST_METHOD' => $disallowedMethod,
+        'REQUEST_URI' => '/upload/2026/11/sample.jpg',
+        'SCRIPT_NAME' => '/plugins/piwigo_privacy/get.php',
+        'SCRIPT_FILENAME' => $scriptFilename,
+    ]);
+    Assert::same(0, $resDisallowed['code'], $resDisallowed['stderr']);
+    Assert::same('', $resDisallowed['stderr']);
+    Assert::same('Method Not Allowed', $resDisallowed['stdout']);
+}
+
+foreach (['HEAD', '  head  '] as $headMethod) {
+    $resHeadAjax = $runGet([
+        'REQUEST_METHOD' => $headMethod,
+        'REQUEST_URI' => '/i.php?/upload/2026/11/sample-me.jpg&ajaxload=true',
+        'SCRIPT_NAME' => '/plugins/piwigo_privacy/get.php',
+        'SCRIPT_FILENAME' => $scriptFilename,
+        'HTTP_X_PIWIGO_API' => 'pkid-20261116-abcdef12345678901234:validsecret',
+    ]);
+    Assert::same(0, $resHeadAjax['code'], $resHeadAjax['stderr']);
+    Assert::same('', $resHeadAjax['stderr']);
+    Assert::same('', $resHeadAjax['stdout']);
+
+    $resHeadDeny = $runGet([
+        'REQUEST_METHOD' => $headMethod,
+        'REQUEST_URI' => '/upload/2026/11/level8.jpg',
+        'SCRIPT_NAME' => '/plugins/piwigo_privacy/get.php',
+        'SCRIPT_FILENAME' => $scriptFilename,
+        'HTTP_X_PIWIGO_API' => 'pkid-20261116-useruser123456789012:usersecret',
+    ]);
+    Assert::same(0, $resHeadDeny['code'], $resHeadDeny['stderr']);
+    Assert::same('', $resHeadDeny['stdout']);
+}
+
+$resPaddedGet = $runGet([
+    'REQUEST_METHOD' => '  get  ',
+    'REQUEST_URI' => '/i.php?/upload/2026/11/sample-me.jpg&ajaxload=true',
+    'SCRIPT_NAME' => '/plugins/piwigo_privacy/get.php',
+    'SCRIPT_FILENAME' => $scriptFilename,
+    'HTTP_X_PIWIGO_API' => 'pkid-20261116-abcdef12345678901234:validsecret',
+]);
+Assert::same(0, $resPaddedGet['code'], $resPaddedGet['stderr']);
+Assert::same('{"url":"/_data/i/upload/2026/11/sample-me.jpg"}', $resPaddedGet['stdout']);
+
+// 15. SCRIPT_FILENAME-based root discovery succeeds when BOTH __DIR__ and CWD are outside the Piwigo tree.
+$resScriptFilenameRoot = $runGet([
+    'REQUEST_URI' => '/i.php?/upload/2026/11/sample-me.jpg&ajaxload=true',
+    'SCRIPT_NAME' => '/plugins/piwigo_privacy_sym/get.php',
+    'FORCE_SCRIPT_NAME' => '/plugins/piwigo_privacy_sym/get.php',
+    'SCRIPT_FILENAME' => $symScript,
+    'HTTP_X_PIWIGO_API' => 'pkid-20261116-abcdef12345678901234:validsecret',
+], sys_get_temp_dir(), $symScript);
+Assert::same(0, $resScriptFilenameRoot['code'], $resScriptFilenameRoot['stderr']);
+Assert::same('', $resScriptFilenameRoot['stderr']);
+Assert::same('{"url":"/_data/i/upload/2026/11/sample-me.jpg"}', $resScriptFilenameRoot['stdout']);
+
+// 16. Shutdown guard handles non-removable output buffer cleanly (get.php L54 break) without infinite loop.
+file_put_contents($tmpPiwigo . '/plugins/piwigo_privacy/nonremovable_ob_wrapper.php', <<<'PHP'
+<?php
+ob_start(static fn (string $b): string => $b, 0, 0);
+require __DIR__ . '/get.php';
+PHP);
+$resNonRemovableOb = $runGet([
+    'REQUEST_URI' => '/upload/2026/11/sample.jpg',
+    'SCRIPT_NAME' => '/plugins/piwigo_privacy/get.php',
+    'SCRIPT_FILENAME' => $scriptFilename,
+    'MOCK_COMMON_EARLY_EXIT' => '1',
+], $tmpPiwigo . '/plugins/piwigo_privacy', 'nonremovable_ob_wrapper.php');
+Assert::same(0, $resNonRemovableOb['code'], $resNonRemovableOb['stderr']);
+Assert::same('Internal Server Error', $resNonRemovableOb['stdout']);
+

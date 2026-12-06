@@ -72,13 +72,26 @@ class Template
 }
 class pwg_image
 {
-    public static function get_library(?string $library = null, ?string $ext = null): string|false { return 'gd'; }
+    public static function get_library(?string $library = null, ?string $ext = null): string|false
+    {
+        if (array_key_exists('pwg_image_lib_override', $GLOBALS)) {
+            return $GLOBALS['pwg_image_lib_override'];
+        }
+        return 'gd';
+    }
     public static function get_rotation_angle(string $source_filepath): int { return 0; }
     public static function get_rotation_code_from_angle(int $angle): int { return 0; }
     public static function get_rotation_angle_from_code(int|string $code): int { return 0; }
 }
 
-function check_status(int $lvl): void {}
+$GLOBALS['check_status_calls'] = [];
+function check_status(int $lvl): void
+{
+    $GLOBALS['check_status_calls'][] = $lvl;
+    if (!empty($GLOBALS['deny_check_status'])) {
+        throw new \RuntimeException('check_status denied');
+    }
+}
 function is_admin(): bool { return ($GLOBALS['user']['id'] ?? 2) === 1; }
 function is_a_guest(): bool { return ($GLOBALS['user']['id'] ?? 2) === 2; }
 function is_autorize_status(int $lvl): bool { return true; }
@@ -550,12 +563,15 @@ unset($_GET['part']);
 
 // SEC-035: Subprocess verifying user_init neutralizes action.php session_cache_limiter('public') on ACTION.PHP before gallery_locked!
 $mainIncReal = realpath(__DIR__ . '/../main.inc.php');
+$adminPhpReal = realpath(__DIR__ . '/../admin.php');
+$maintainPhpReal = realpath(__DIR__ . '/../maintain.class.php');
 $runAdmSub = static function (string $snippet): string {
     $script = tempnam(sys_get_temp_dir(), 'pwg_adm_sub_');
     Assert::type('string', $script);
     file_put_contents($script, "<?php\n" . $snippet);
     try {
         $cmd = [PHP_BINARY];
+        $env = $_ENV;
         $covOut = getenv('PWG_COV_OUT_DIR');
         $covPrepend = getenv('PWG_COV_PREPEND');
         if (is_string($covOut) && $covOut !== '' && is_string($covPrepend) && is_file($covPrepend)) {
@@ -565,9 +581,11 @@ $runAdmSub = static function (string $snippet): string {
             $cmd[] = 'pcov.directory=' . realpath(__DIR__ . '/..');
             $cmd[] = '-d';
             $cmd[] = 'auto_prepend_file=' . $covPrepend;
+            $env['PWG_COV_OUT_DIR'] = $covOut;
+            $env['PWG_COV_PREPEND'] = $covPrepend;
         }
         $cmd[] = $script;
-        $proc = proc_open($cmd, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, null, $_ENV);
+        $proc = proc_open($cmd, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, null, $env);
         Assert::type('resource', $proc);
         $out = (string) stream_get_contents($pipes[1]);
         $err = (string) stream_get_contents($pipes[2]);
@@ -590,16 +608,109 @@ $sec035Snippet = 'define("PHPWG_ROOT_PATH","./"); define("EVENT_HANDLER_PRIORITY
     . 'echo "LIM=" . session_cache_limiter();';
 Assert::same('LIM=', $runAdmSub($sec035Snippet));
 
-// Direct access to main.inc.php without PHPWG_ROOT_PATH fails closed immediately
+// Direct access to main.inc.php, admin.php, and maintain.class.php without PHPWG_ROOT_PATH fails closed immediately
 Assert::same('Hacking attempt!', $runAdmSub('require ' . var_export($mainIncReal, true) . ';'));
+Assert::same('Hacking attempt!', $runAdmSub('require ' . var_export($adminPhpReal, true) . ';'));
+Assert::same('Hacking attempt!', $runAdmSub('require ' . var_export($maintainPhpReal, true) . ';'));
 
-// pwg_privacy_on_section_init recognizes /download/f12 URI path even when $tokens[2] !== 'download'
+// admin.php: check_status(ACCESS_ADMINISTRATOR) enforcement, derivative_url_style fallback/unknown, graphicsLibrary='none'/'unavailable', non-Template $template
+$GLOBALS['check_status_calls'] = [];
+$GLOBALS['deny_check_status'] = true;
+Assert::exception(
+    static function () use ($adminPhpReal): void {
+        $template = new Template();
+        require $adminPhpReal;
+    },
+    \RuntimeException::class,
+    'check_status denied'
+);
+Assert::same([ACCESS_ADMINISTRATOR], $GLOBALS['check_status_calls']);
+$GLOBALS['deny_check_status'] = false;
+
+// derivative_url_style missing/non-scalar -> fallback 0; unknown integer -> raw string; graphicsLibrary='none' when get_library() returns false/''
+$savedDerivStyle = $GLOBALS['conf']['derivative_url_style'];
+unset($GLOBALS['conf']['derivative_url_style']);
+$GLOBALS['pwg_image_lib_override'] = false;
+$template = new Template();
+require $adminPhpReal;
+Assert::same('0 — Auto (static when cached, i.php when uncached)', $template->vars['PWG_PRIVACY_DERIV_STYLE']);
+Assert::same('none', $template->vars['PWG_PRIVACY_GFX_LIB']);
+
+$GLOBALS['conf']['derivative_url_style'] = ['non-scalar'];
+$GLOBALS['pwg_image_lib_override'] = '';
+$template = new Template();
+require $adminPhpReal;
+Assert::same('0 — Auto (static when cached, i.php when uncached)', $template->vars['PWG_PRIVACY_DERIV_STYLE']);
+Assert::same('none', $template->vars['PWG_PRIVACY_GFX_LIB']);
+
+$GLOBALS['conf']['derivative_url_style'] = 99;
+unset($GLOBALS['pwg_image_lib_override']);
+$template = new Template();
+require $adminPhpReal;
+Assert::same('99', $template->vars['PWG_PRIVACY_DERIV_STYLE']);
+Assert::same('gd', $template->vars['PWG_PRIVACY_GFX_LIB']);
+$GLOBALS['conf']['derivative_url_style'] = $savedDerivStyle;
+
+// Non-Template $template does not crash or get mutated
+$template = new \stdClass();
+require $adminPhpReal;
+Assert::same([], get_object_vars($template));
+$template = new Template();
+
+// admin.php subprocess without pwg_image class yields PWG_PRIVACY_GFX_LIB='unavailable'
+$unavailRoot = create_test_temp_dir('pwg_adm_unavail_');
+$unavailSnippet = 'define("PHPWG_ROOT_PATH", ' . var_export($unavailRoot . '/', true) . '); '
+    . 'define("ACCESS_ADMINISTRATOR", 3); define("EVENT_HANDLER_PRIORITY_NEUTRAL", 50); '
+    . 'function check_status($l){} function add_event_handler($e,$f,$p=50){} '
+    . 'class Template { public array $vars = []; public function assign($k,$v=null){$this->vars = is_array($k) ? array_merge($this->vars,$k) : $this->vars + [$k=>$v];} public function set_filename($h,$f){return true;} public function assign_var_from_handle($v,$h){} } '
+    . '$conf = ["piwigo_privacy_mode"=>"php"]; $template = new Template(); '
+    . 'require ' . var_export($mainIncReal, true) . '; '
+    . 'require ' . var_export($adminPhpReal, true) . '; '
+    . 'echo $template->vars["PWG_PRIVACY_GFX_LIB"];';
+Assert::same('unavailable', $runAdmSub($unavailSnippet));
+
+// maintain.class.php: uninstall() preserves non-pwg_priv_*.lock files, handles missing _data/tmp, and honors custom data_location
+$savedDataLoc = $GLOBALS['conf']['data_location'];
+file_put_contents($root . '/_data/tmp/pwg_priv_deadbeef.lock', 'lock');
+file_put_contents($root . '/_data/tmp/other.lock', 'keep-other-lock');
+file_put_contents($root . '/_data/tmp/pwg_priv_keep.txt', 'keep-txt');
+file_put_contents($root . '/_data/tmp/session_cache.dat', 'keep-dat');
+$maint->uninstall();
+Assert::false(is_file($root . '/_data/tmp/pwg_priv_deadbeef.lock'));
+Assert::true(is_file($root . '/_data/tmp/other.lock'));
+Assert::true(is_file($root . '/_data/tmp/pwg_priv_keep.txt'));
+Assert::true(is_file($root . '/_data/tmp/session_cache.dat'));
+
+$GLOBALS['conf']['data_location'] = 'missing_data_dir/';
+$maint->uninstall();
+Assert::false(is_dir($root . '/missing_data_dir'));
+
+mkdir($root . '/custom_data/tmp', 0755, true);
+file_put_contents($root . '/custom_data/tmp/pwg_priv_cust.lock', 'cust-lock');
+file_put_contents($root . '/custom_data/tmp/keep.txt', 'cust-keep');
+file_put_contents($root . '/_data/tmp/pwg_priv_untouched.lock', 'untouched');
+$GLOBALS['conf']['data_location'] = './custom_data/';
+$maint->uninstall();
+Assert::false(is_file($root . '/custom_data/tmp/pwg_priv_cust.lock'));
+Assert::true(is_file($root . '/custom_data/tmp/keep.txt'));
+Assert::true(is_file($root . '/_data/tmp/pwg_priv_untouched.lock'));
+$GLOBALS['conf']['data_location'] = $savedDataLoc;
+
+// pwg_privacy_on_section_init recognizes /download/f12 URI path AND $_GET['download'] parameter
 $GLOBALS['page'] = ['section' => 'categories'];
 $GLOBALS['tokens'] = ['pshare', str_repeat('ShareKey99', 3)];
 $_SERVER['REQUEST_URI'] = '/piwigo/pshare/' . str_repeat('ShareKey99', 3) . '/download/f12';
 @session_start();
 pwg_privacy_on_section_init();
 Assert::notSame(PHP_SESSION_ACTIVE, session_status());
+
+$_SERVER['REQUEST_URI'] = '/piwigo/index.php?/pshare/' . str_repeat('ShareKey99', 3);
+$_GET['download'] = '1';
+@session_start();
+Assert::same(PHP_SESSION_ACTIVE, session_status());
+pwg_privacy_on_section_init();
+Assert::notSame(PHP_SESSION_ACTIVE, session_status());
+unset($_GET['download']);
 
 // pwg_privacy_on_end_picture ignores non-object $template cleanly
 $savedTpl = $GLOBALS['template'];
@@ -633,6 +744,21 @@ pwg_privacy_harden_action_download();
 Assert::same('', ob_get_clean());
 unset($_GET['part'], $_GET['download'], $_SERVER['REQUEST_METHOD']);
 
+// pwg_privacy_harden_action_download in MODE_NGINX emits no body (X-Accel-Redirect path) and decodes HTML entities in download filename
+$GLOBALS['conf']['piwigo_privacy_mode'] = 'nginx';
+$GLOBALS['conf']['piwigo_privacy_redirect_header'] = 'X-Accel-Redirect';
+pwg_privacy_get_config(true);
+$file = $root . '/upload/2026/vector.svg';
+$element_info = ['id' => 12, 'path' => './upload/2026/vector.svg', 'file' => 'report &amp; &#039;2026&#039;.svg', 'level' => 0];
+$_GET['download'] = '1';
+ob_start();
+pwg_privacy_harden_action_download();
+Assert::same('', ob_get_clean());
+unset($_GET['download']);
+$GLOBALS['conf']['piwigo_privacy_mode'] = 'php';
+unset($GLOBALS['conf']['piwigo_privacy_redirect_header']);
+pwg_privacy_get_config(true);
+
 // Non-admin with partial $element_info (no 'level'/'id') accesses allowed vector.svg cleanly
 $GLOBALS['user'] = ['id' => 5, 'level' => 0, 'enabled_high' => 'false', 'forbidden_categories' => ''];
 $GLOBALS['page'] = ['user_use_cache' => true];
@@ -661,3 +787,130 @@ Assert::exception(
     'Access Denied',
     403
 );
+
+// Real HTTP wire verification via php -S for main.inc.php headers:
+// - pwg_privacy_harden_action_download() in MODE_NGINX (X-Accel-Redirect + HTML-entity decoded Content-Disposition)
+// - pwg_privacy_on_init() Referrer-Policy: same-origin (on ?auth= and pshare, absent otherwise)
+// - pwg_privacy_on_section_init() via $_GET['download'] (Referrer-Policy, Cache-Control, Vary, X-Content-Type-Options)
+$wireRouter = $root . '/wire_router.php';
+$wireScript = <<<'PHP'
+<?php
+define('PWG_PRIVACY_TESTING', true);
+define('ACCESS_ADMINISTRATOR', 3);
+define('ACCESS_GUEST', 1);
+define('EVENT_HANDLER_PRIORITY_NEUTRAL', 50);
+define('PHPWG_ROOT_PATH', __DIR__ . '/');
+$conf = [
+    'piwigo_privacy_mode' => 'nginx',
+    'piwigo_privacy_redirect_header' => 'X-Accel-Redirect',
+    'file_ext' => ['jpg', 'png', 'svg'],
+    'data_location' => '_data/',
+];
+$page = ['section' => 'categories'];
+$user = ['id' => 1, 'level' => 8, 'enabled_high' => 'true', 'forbidden_categories' => ''];
+function add_event_handler($e, $f, $p = 50) { return true; }
+function remove_event_handler($e, $f, $p = 50) { return true; }
+function is_admin() { return true; }
+function is_a_guest() { return false; }
+function get_root_url() { return '/piwigo/'; }
+function get_absolute_root_url($s = true) { return 'https://gallery.example.com/piwigo/'; }
+require_once __MAIN_INC__;
+
+$case = $_GET['case'] ?? '';
+if ($case === 'nginx_download') {
+    $file = __DIR__ . '/upload/2026/vector.svg';
+    $element_info = ['id' => 12, 'path' => './upload/2026/vector.svg', 'file' => 'report &amp; &#039;2026&#039;.svg', 'level' => 0];
+    pwg_privacy_harden_action_download();
+    exit;
+}
+if ($case === 'on_init_auth') {
+    pwg_privacy_on_init();
+    echo 'OK';
+    exit;
+}
+if ($case === 'on_init_plain') {
+    pwg_privacy_on_init();
+    echo 'OK';
+    exit;
+}
+if ($case === 'section_download') {
+    $tokens = ['pshare', str_repeat('ShareKey99', 3)];
+    pwg_privacy_on_section_init();
+    echo 'OK';
+    exit;
+}
+PHP;
+file_put_contents($wireRouter, str_replace('__MAIN_INC__', var_export($mainIncReal, true), $wireScript));
+
+$sockProbe = stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
+Assert::notSame(false, $sockProbe, (string) $errstr);
+$sockAddr = stream_socket_get_name($sockProbe, false);
+Assert::type('string', $sockAddr);
+fclose($sockProbe);
+$port = (int) substr($sockAddr, (int) strrpos($sockAddr, ':') + 1);
+
+$srvProc = proc_open(
+    [PHP_BINARY, '-S', '127.0.0.1:' . $port, $wireRouter],
+    [0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['pipe', 'w']],
+    $srvPipes,
+    $root
+);
+Assert::type('resource', $srvProc);
+try {
+    $ready = false;
+    $deadline = microtime(true) + 3.0;
+    while (microtime(true) < $deadline) {
+        $c = @stream_socket_client('tcp://127.0.0.1:' . $port, $e1, $e2, 0.2);
+        if (is_resource($c)) {
+            fclose($c);
+            $ready = true;
+            break;
+        }
+        usleep(20000);
+    }
+    Assert::true($ready, 'php -S wire test server failed to start');
+
+    $httpGet = static function (string $path) use ($port): array {
+        $fp = stream_socket_client('tcp://127.0.0.1:' . $port, $e1, $e2, 2.0);
+        Assert::type('resource', $fp);
+        fwrite($fp, "GET {$path} HTTP/1.1\r\nHost: 127.0.0.1:{$port}\r\nConnection: close\r\n\r\n");
+        $raw = (string) stream_get_contents($fp);
+        fclose($fp);
+        [$head, $body] = array_pad(explode("\r\n\r\n", $raw, 2), 2, '');
+        $lines = explode("\r\n", $head);
+        $statusLine = array_shift($lines) ?: '';
+        $headers = [];
+        foreach ($lines as $line) {
+            $pos = strpos($line, ':');
+            if ($pos !== false) {
+                $headers[strtolower(trim(substr($line, 0, $pos)))] = trim(substr($line, $pos + 1));
+            }
+        }
+        return ['status' => $statusLine, 'headers' => $headers, 'body' => $body];
+    };
+
+    $resNginx = $httpGet('/?case=nginx_download&download=1');
+    Assert::same('/_pwg_priv/upload/2026/vector.svg', $resNginx['headers']['x-accel-redirect'] ?? null);
+    Assert::same(
+        "attachment; filename=\"report & '2026'.svg\"; filename*=UTF-8''report%20%26%20%272026%27.svg",
+        $resNginx['headers']['content-disposition'] ?? null
+    );
+    Assert::same('', $resNginx['body']);
+
+    $resAuthInit = $httpGet('/?case=on_init_auth&auth=' . str_repeat('AuthKey888', 3));
+    Assert::same('same-origin', $resAuthInit['headers']['referrer-policy'] ?? null);
+
+    $resPlainInit = $httpGet('/?case=on_init_plain');
+    Assert::false(isset($resPlainInit['headers']['referrer-policy']));
+
+    $resSecDl = $httpGet('/?case=section_download&download=1');
+    Assert::same('same-origin', $resSecDl['headers']['referrer-policy'] ?? null);
+    Assert::same('private, no-store, no-cache, must-revalidate', $resSecDl['headers']['cache-control'] ?? null);
+    Assert::same('Cookie, X-PIWIGO-API', $resSecDl['headers']['vary'] ?? null);
+    Assert::same('nosniff', $resSecDl['headers']['x-content-type-options'] ?? null);
+} finally {
+    proc_terminate($srvProc);
+    fclose($srvPipes[2]);
+    proc_close($srvProc);
+}
+

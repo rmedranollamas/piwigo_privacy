@@ -422,9 +422,74 @@ Assert::exception(
     400
 );
 
+// 12. Cover RequestParser.php L520 (isUploadInsideDataLocation when uploadDir === null) + subtle edge cases
+$nullUploadOverlapCfg = Config::fromPiwigoConf([
+    'piwigo_privacy_mode' => 'nginx',
+    'data_location' => 'upload/',
+    'upload_dir' => '',
+]);
+Assert::null($nullUploadOverlapCfg->uploadDir);
+Assert::exception(
+    static fn () => RequestParser::parse(['REQUEST_URI' => '/upload/2026/a.jpg'], $nullUploadOverlapCfg),
+    HttpException::class,
+    '%a?%Media root is not allowed%a?%',
+    400
+);
 
+// Theme & plugin derivatives via /_data/i/ and /i.php? are allowed, while direct /themes/ or /plugins/ are rejected
+$rThemeDeriv = RequestParser::parse(['REQUEST_URI' => '/_data/i/themes/default/icon-me.png'], $nginxCfg);
+Assert::true($rThemeDeriv->isDerivativeRequest);
+Assert::same('./_data/i/themes/default/icon-me.png', $rThemeDeriv->normalizedPath);
 
+$rPluginDeriv = RequestParser::parse(['REQUEST_URI' => '/i.php?/plugins/piwigo_privacy/default-th.png'], $nginxCfg);
+Assert::true($rPluginDeriv->isDerivativeRequest);
+Assert::same('./_data/i/plugins/piwigo_privacy/default-th.png', $rPluginDeriv->normalizedPath);
 
+Assert::same(
+    './upload/2026/photo.jpg',
+    RequestParser::parse(['REQUEST_URI' => '/upload/./2026/%2e/photo.jpg'], $phpCfg)->normalizedPath
+);
 
+foreach ([
+    '/themes/default/icon.png',
+    '/plugins/other/secret.jpg',
+    '/upload/2026/%2e%2e%2e/photo.jpg',
+    '/upload/2026/a%7f.jpg',
+    '/upload/2026/a%01.jpg',
+    '/plugins/piwigo_privacy/get.php?img_id=42&file=',
+    '/plugins/piwigo_privacy/get.php?img_id=4294967296&file=upload/a.jpg',
+] as $edgeBadUri) {
+    Assert::exception(
+        static fn () => RequestParser::parse(['REQUEST_URI' => $edgeBadUri], $phpCfg),
+        HttpException::class,
+        null,
+        400
+    );
+}
 
+// Max uint32 img_id=4294967295 is accepted; inner & and top-level &amp; propagate ajaxload & pshare; method normalized
+$rMaxId = RequestParser::parse([
+    'REQUEST_METHOD' => 'head',
+    'REQUEST_URI' => '/plugins/piwigo_privacy/get.php?img_id=4294967295&file=i.php%3F%2Fupload%2F2026%2Fa-me.jpg%26ajaxload%3Dtrue%26pshare%3D' . $pshareKey,
+], $phpCfg);
+Assert::same(4294967295, $rMaxId->imgId);
+Assert::same('HEAD', $rMaxId->method);
+Assert::true($rMaxId->isDerivativeRequest);
+Assert::true($rMaxId->ajaxload);
+Assert::same($pshareKey, $rMaxId->pshareKey);
 
+$rTopAmp = RequestParser::parse([
+    'REQUEST_URI' => '/i.php?/upload/2026/a-me.jpg&amp;ajaxload=true&amp;pshare=' . $pshareKey,
+], $nginxCfg);
+Assert::true($rTopAmp->ajaxload);
+Assert::same($pshareKey, $rTopAmp->pshareKey);
+
+Assert::exception(
+    static fn () => RequestParser::parse([
+        'REQUEST_METHOD' => 'POST',
+        'REQUEST_URI' => '/upload/2026/a.jpg',
+    ], $nginxCfg),
+    HttpException::class,
+    '%a?%Method Not Allowed%a?%',
+    405
+);

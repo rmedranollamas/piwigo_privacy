@@ -85,7 +85,6 @@ $pluginRoot = __DIR__ . '/..';
 // 1. SEC-009 & SEC-021: admin.php subfolder PWG_PRIVACY_ROOT_URL & PWG_PRIVACY_DEFAULT_REDIRECT
 // -----------------------------------------------------------------------------
 
-// Subfolder install without piwigo_privacy_base_path resolves from get_absolute_root_url(false)
 $template = new Template();
 $_SERVER['SCRIPT_NAME'] = '/piwigo/admin.php';
 $GLOBALS['test_abs_root_url'] = '//gallery.example.com/piwigo/';
@@ -93,32 +92,27 @@ require $pluginRoot . '/admin.php';
 Assert::same('/piwigo/', $template->vars['PWG_PRIVACY_ROOT_URL']);
 Assert::false($template->vars['PWG_PRIVACY_DEFAULT_REDIRECT']);
 
-// Deep subfolder without trailing slash normalizes cleanly
 $template = new Template();
 $GLOBALS['test_abs_root_url'] = 'https://gallery.example.com/apps/piwigo';
 require $pluginRoot . '/admin.php';
 Assert::same('/apps/piwigo/', $template->vars['PWG_PRIVACY_ROOT_URL']);
 
-// Root install with trailing slash resolves to '/'
 $template = new Template();
 $_SERVER['SCRIPT_NAME'] = '/admin.php';
 $GLOBALS['test_abs_root_url'] = '//gallery.example.com/';
 require $pluginRoot . '/admin.php';
 Assert::same('/', $template->vars['PWG_PRIVACY_ROOT_URL']);
 
-// Root install with no path component in get_absolute_root_url(false) resolves to '/'
 $template = new Template();
 $GLOBALS['test_abs_root_url'] = 'https://gallery.example.com';
 require $pluginRoot . '/admin.php';
 Assert::same('/', $template->vars['PWG_PRIVACY_ROOT_URL']);
 
-// Plugin-directory URL from get_absolute_root_url(false) is ignored so root does not become /plugins/.../
 $template = new Template();
 $GLOBALS['test_abs_root_url'] = 'https://gallery.example.com/plugins/piwigo_privacy/';
 require $pluginRoot . '/admin.php';
 Assert::same('/', $template->vars['PWG_PRIVACY_ROOT_URL']);
 
-// Explicit piwigo_privacy_base_path overrides get_absolute_root_url(false), and default_redirect=true propagates
 $template = new Template();
 $GLOBALS['test_abs_root_url'] = '//gallery.example.com/ignored/';
 $GLOBALS['conf']['piwigo_privacy_base_path'] = '/custom-sub/';
@@ -130,128 +124,552 @@ Assert::true($template->vars['PWG_PRIVACY_DEFAULT_REDIRECT']);
 unset($GLOBALS['conf']['piwigo_privacy_base_path'], $GLOBALS['conf']['piwigo_privacy_default_redirect'], $_SERVER['SCRIPT_NAME']);
 
 // -----------------------------------------------------------------------------
-// 2. SEC-007 & SEC-021: admin.tpl warning banner and hardened perimeter probes
+// 2. SEC-007 & SEC-021: Semantic rendering & behavioral JS probe verification for admin.tpl
 // -----------------------------------------------------------------------------
 
 $adminTpl = file_get_contents($pluginRoot . '/admin.tpl');
 Assert::type('string', $adminTpl);
 
-// SEC-007: MODE_PHP banner warns operators to block /i.php and /i in addition to media dirs
-Assert::contains('<code>/upload/</code>', $adminTpl);
-Assert::contains('<code>/galleries/</code>', $adminTpl);
-Assert::contains('<code>/_data/i/</code>', $adminTpl);
-Assert::contains('<code>/i.php</code>', $adminTpl);
-Assert::contains('<code>/i</code>', $adminTpl);
+/**
+ * Renders admin.tpl Smarty conditionals and escaped variables from admin.php $template->vars.
+ *
+ * @param array<string, mixed> $vars
+ */
+$renderAdminTpl = static function (string $tpl, array $vars): string {
+    $rendered = preg_replace_callback(
+        '/\{if \$PWG_PRIVACY_IS_PHP_MODE\}(.*?)\{\/if\}/s',
+        static fn (array $m): string => !empty($vars['PWG_PRIVACY_IS_PHP_MODE']) ? $m[1] : '',
+        $tpl
+    ) ?? $tpl;
+    $rendered = preg_replace_callback(
+        '/\{if \$PWG_PRIVACY_DEFAULT_REDIRECT\}1\{else\}0\{\/if\}/',
+        static fn (): string => !empty($vars['PWG_PRIVACY_DEFAULT_REDIRECT']) ? '1' : '0',
+        $rendered
+    ) ?? $rendered;
+    $rendered = preg_replace_callback(
+        '/\{\$([A-Z0-9_]+)(\|escape:\'html\')?\}/',
+        static function (array $m) use ($vars): string {
+            $val = (string) ($vars[$m[1]] ?? '');
+            return isset($m[2]) && $m[2] !== '' ? htmlspecialchars($val, ENT_QUOTES, 'UTF-8') : $val;
+        },
+        $rendered
+    ) ?? $rendered;
+    return $rendered;
+};
 
-// SEC-021: Button passes default_redirect and internal_prefix cleanly
-Assert::contains('data-default-redirect="{if $PWG_PRIVACY_DEFAULT_REDIRECT}1{else}0{/if}"', $adminTpl);
-Assert::contains('data-internal-prefix="{$PWG_PRIVACY_INTERNAL_PREFIX|escape:\'html\'}"', $adminTpl);
+// 2a. MODE_PHP renders warning banner covering all protected media & derivative endpoints; MODE_NGINX hides it
+$savedMode = $GLOBALS['conf']['piwigo_privacy_mode'];
+$savedHeader = $GLOBALS['conf']['piwigo_privacy_redirect_header'];
+$GLOBALS['conf']['piwigo_privacy_mode'] = 'php';
+unset($GLOBALS['conf']['piwigo_privacy_redirect_header']);
+$tplPhp = new Template();
+require $pluginRoot . '/admin.php';
+$renderedPhpHtml = $renderAdminTpl($adminTpl, $tplPhp->vars);
+foreach (['/upload/', '/galleries/', '/_data/i/', '/i.php', '/i', 'X-Accel-Redirect'] as $protectedEndpoint) {
+    Assert::contains($protectedEndpoint, $renderedPhpHtml);
+}
 
-// SEC-021: Authenticated probe expects [403] (never [404]), honors defaultRedirect, checks Vary + private + nosniff
-Assert::notContains("path: 'upload/nonexistent-probe.jpg', allowedStatuses: [404]", $adminTpl);
-Assert::contains("path: 'upload/nonexistent-probe.jpg', allowedStatuses: [403], allowRedirect: defaultRedirect, credentials: 'same-origin', requirePrivateHeaders: true", $adminTpl);
-Assert::contains("res.headers.get('Vary')", $adminTpl);
-Assert::contains("!vary.includes('x-piwigo-api')", $adminTpl);
-Assert::contains("!cc.includes('private')", $adminTpl);
-Assert::contains("nosniff !== 'nosniff'", $adminTpl);
+$GLOBALS['conf']['piwigo_privacy_mode'] = 'nginx';
+$GLOBALS['conf']['piwigo_privacy_redirect_header'] = 'X-Accel-Redirect';
+$tplNginx = new Template();
+require $pluginRoot . '/admin.php';
+$renderedNginxHtml = $renderAdminTpl($adminTpl, $tplNginx->vars);
+Assert::notContains('Standalone PHP Streaming Mode Active', $renderedNginxHtml);
+$GLOBALS['conf']['piwigo_privacy_mode'] = $savedMode;
+$GLOBALS['conf']['piwigo_privacy_redirect_header'] = $savedHeader;
 
-// SEC-021: Expanded probes cover /galleries/, /_data/i/, internal prefix (404), and include/Config.php (403)
-Assert::contains("path: 'galleries/nonexistent-probe.jpg'", $adminTpl);
-Assert::contains("path: '_data/i/upload/nonexistent-probe-th.jpg'", $adminTpl);
-Assert::contains("url: internalPrefix + 'upload/probe.jpg', allowedStatuses: [404]", $adminTpl);
-Assert::contains("'/include/Config.php', allowedStatuses: [403]", $adminTpl);
-Assert::notContains('allowRedirect: true', $adminTpl);
+// Verify button attributes HTML-escape special chars safely
+$escapedHtml = $renderAdminTpl($adminTpl, array_merge($tplNginx->vars, [
+    'PWG_PRIVACY_ROOT_URL' => '/sub"/',
+    'PWG_PRIVACY_PLUGIN_DIR' => 'piwigo<script>',
+    'PWG_PRIVACY_INTERNAL_PREFIX' => '/_pwg"priv/',
+    'PWG_PRIVACY_DEFAULT_REDIRECT' => true,
+]));
+Assert::contains('data-root="/sub&quot;/"', $escapedHtml);
+Assert::contains('data-plugin-dir="piwigo&lt;script&gt;"', $escapedHtml);
+Assert::contains('data-internal-prefix="/_pwg&quot;priv/"', $escapedHtml);
+Assert::contains('data-default-redirect="1"', $escapedHtml);
+
+// 2b. Execute the embedded <script> in Node.js (when available) against a simulated DOM & fetch() to verify actual probe behavior,
+//     with a PHP semantic fallback for minimal PHP-only CI runners without Node.
+Assert::same(1, preg_match('/<script>(.*?)<\/script>/s', $adminTpl, $jsMatch));
+$probeScript = $jsMatch[1];
+
+$nodeCheckProc = @proc_open(['node', '--version'], [0 => ['file', '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $nodeCheckPipes);
+$hasNode = false;
+if (is_resource($nodeCheckProc)) {
+    stream_get_contents($nodeCheckPipes[1]);
+    stream_get_contents($nodeCheckPipes[2]);
+    fclose($nodeCheckPipes[1]);
+    fclose($nodeCheckPipes[2]);
+    $hasNode = (proc_close($nodeCheckProc) === 0);
+}
+
+if ($hasNode) {
+    $runProbeJs = static function (array $btnAttrs, array $scenario) use ($probeScript, $root): array {
+        $scriptBody = $probeScript;
+        $harness = <<<'JS'
+const btnAttrs = __BTN_ATTRS__;
+const scenario = __SCENARIO__;
+const resultsEl = { _children: [], textContent: '', innerHTML: '', appendChild(el) { this._children.push(el); } };
+let clickHandler = null;
+const btnEl = {
+  getAttribute(name) { return Object.prototype.hasOwnProperty.call(btnAttrs, name) ? btnAttrs[name] : null; },
+  addEventListener(ev, fn) { if (ev === 'click') clickHandler = fn; },
+};
+globalThis.document = {
+  getElementById(id) {
+    if (id === 'pwg-privacy-run-probes') return btnEl;
+    if (id === 'pwg-privacy-probe-results') return resultsEl;
+    return null;
+  },
+  createElement(tag) {
+    return { tag, style: {}, children: [], textContent: '', appendChild(c) { this.children.push(c); } };
+  },
+};
+const fetchCalls = [];
+globalThis.fetch = async function (url, opts) {
+  fetchCalls.push({ url, opts });
+  const key = (opts && opts.credentials ? opts.credentials : '') + ' ' + url;
+  const resp = scenario[key] || scenario[url] || { status: 403, type: 'basic', headers: {} };
+  const hdrMap = {};
+  for (const [k, v] of Object.entries(resp.headers || {})) {
+    hdrMap[k.toLowerCase()] = String(v);
+  }
+  return {
+    status: resp.status ?? 0,
+    type: resp.type ?? 'basic',
+    headers: { get(n) { return Object.prototype.hasOwnProperty.call(hdrMap, n.toLowerCase()) ? hdrMap[n.toLowerCase()] : null; } },
+  };
+};
+__PROBE_SCRIPT__
+(async () => {
+  if (!clickHandler) throw new Error('click handler not registered');
+  await clickHandler();
+  const list = resultsEl._children[0];
+  const items = list ? list.children.map((li) => li.textContent) : [];
+  process.stdout.write(JSON.stringify({ fetchCalls, items }));
+})();
+JS;
+        $code = str_replace(
+            ['__BTN_ATTRS__', '__SCENARIO__', '__PROBE_SCRIPT__'],
+            [json_encode($btnAttrs, JSON_THROW_ON_ERROR), json_encode($scenario, JSON_THROW_ON_ERROR), $scriptBody],
+            $harness
+        );
+        $tmpJs = $root . '/pwg_probe_' . bin2hex(random_bytes(4)) . '.js';
+        file_put_contents($tmpJs, $code);
+        try {
+            $proc = proc_open(['node', $tmpJs], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+            Assert::type('resource', $proc);
+            $out = (string) stream_get_contents($pipes[1]);
+            $err = (string) stream_get_contents($pipes[2]);
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+            Assert::same(0, proc_close($proc), $err);
+            $decoded = json_decode($out, true, 512, JSON_THROW_ON_ERROR);
+            Assert::type('array', $decoded);
+            return $decoded;
+        } finally {
+            @unlink($tmpJs);
+        }
+    };
+
+    $secHeaders = [
+        'Cache-Control' => 'private, no-store',
+        'Vary' => 'Cookie, X-PIWIGO-API',
+        'X-Content-Type-Options' => 'nosniff',
+    ];
+    $goodScenario = [
+        'omit /piwigo/local/config/database.inc.php' => ['status' => 403],
+        'omit /piwigo/_data/logs/' => ['status' => 403],
+        'omit /piwigo/admin/include/functions.php/info' => ['status' => 403],
+        'omit /piwigo/plugins/piwigo_privacy/piwigo-nginx-site' => ['status' => 403],
+        'omit /piwigo/plugins/piwigo_privacy/include/Config.php' => ['status' => 403],
+        'omit /piwigo/plugins/piwigo_privacy/get.php' => ['status' => 400, 'headers' => $secHeaders],
+        'omit /_pwg_priv/upload/probe.jpg' => ['status' => 404],
+        'omit /piwigo/upload/nonexistent-probe.jpg' => ['status' => 403],
+        'omit /piwigo/galleries/nonexistent-probe.jpg' => ['status' => 403],
+        'omit /piwigo/_data/i/upload/nonexistent-probe-th.jpg' => ['status' => 403],
+        'omit /piwigo/i.php?/upload/nonexistent-probe-th.jpg' => ['status' => 403],
+        'same-origin /piwigo/upload/nonexistent-probe.jpg' => ['status' => 403, 'headers' => $secHeaders],
+    ];
+    $goodOut = $runProbeJs([
+        'data-root' => '/piwigo/',
+        'data-plugin-dir' => 'piwigo_privacy',
+        'data-internal-prefix' => '/_pwg_priv/',
+        'data-default-redirect' => '0',
+    ], $goodScenario);
+
+    Assert::count(12, $goodOut['items']);
+    foreach ($goodOut['items'] as $line) {
+        Assert::true(str_starts_with($line, '[PASS] '), "Expected PASS, got: {$line}");
+    }
+    foreach ($goodOut['fetchCalls'] as $call) {
+        Assert::same('manual', $call['opts']['redirect'] ?? null);
+        Assert::same('GET', $call['opts']['method'] ?? null);
+    }
+
+    $badScenarios = [
+        'auth_404' => ['same-origin /piwigo/upload/nonexistent-probe.jpg' => ['status' => 404, 'headers' => $secHeaders]],
+        'auth_missing_vary' => ['same-origin /piwigo/upload/nonexistent-probe.jpg' => ['status' => 403, 'headers' => ['Cache-Control' => 'private', 'Vary' => 'Cookie', 'X-Content-Type-Options' => 'nosniff']]],
+        'auth_public_cc' => ['same-origin /piwigo/upload/nonexistent-probe.jpg' => ['status' => 403, 'headers' => ['Cache-Control' => 'public', 'Vary' => 'X-PIWIGO-API', 'X-Content-Type-Options' => 'nosniff']]],
+        'auth_missing_nosniff' => ['same-origin /piwigo/upload/nonexistent-probe.jpg' => ['status' => 403, 'headers' => ['Cache-Control' => 'private', 'Vary' => 'X-PIWIGO-API']]],
+    ];
+    foreach ($badScenarios as $label => $override) {
+        $res = $runProbeJs([
+            'data-root' => '/piwigo/',
+            'data-plugin-dir' => 'piwigo_privacy',
+            'data-internal-prefix' => '//evil.com/leak/',
+            'data-default-redirect' => '0',
+        ], array_merge($goodScenario, $override));
+        $authItem = $res['items'][count($res['items']) - 1];
+        Assert::true(str_starts_with($authItem, '[WARN] '), "Expected WARN for {$label}, got: {$authItem}");
+        $urls = array_column($res['fetchCalls'], 'url');
+        Assert::contains('/_pwg_priv/upload/probe.jpg', $urls);
+        Assert::notContains('//evil.com/leak/upload/probe.jpg', $urls);
+    }
+
+    $redirectScenario = array_merge($goodScenario, [
+        'omit /piwigo/upload/nonexistent-probe.jpg' => ['status' => 0, 'type' => 'opaqueredirect'],
+    ]);
+    $redirOff = $runProbeJs([
+        'data-root' => '/piwigo/',
+        'data-plugin-dir' => 'piwigo_privacy',
+        'data-internal-prefix' => '/_pwg_priv/',
+        'data-default-redirect' => '0',
+    ], $redirectScenario);
+    Assert::true(str_starts_with($redirOff['items'][7], '[WARN] '));
+
+    $redirOn = $runProbeJs([
+        'data-root' => '/piwigo/',
+        'data-plugin-dir' => 'piwigo_privacy',
+        'data-internal-prefix' => '/_pwg_priv/',
+        'data-default-redirect' => '1',
+    ], $redirectScenario);
+    Assert::true(str_starts_with($redirOn['items'][7], '[PASS] '));
+} else {
+    // Minimal PHP-only CI fallback: validate structural probe invariants without Node.js
+    Assert::same(1, preg_match('/const\s+probes\s*=\s*\[(.*?)\];/s', $probeScript, $probesMatch));
+    Assert::same(0, preg_match('/allowRedirect\s*:\s*true\b/', $probesMatch[1]));
+    foreach (['upload/nonexistent-probe.jpg', 'galleries/nonexistent-probe.jpg', '_data/i/upload/nonexistent-probe-th.jpg', 'include/Config.php'] as $expectedProbePath) {
+        Assert::contains($expectedProbePath, $probesMatch[1]);
+    }
+    Assert::same(1, preg_match('/upload\/nonexistent-probe\.jpg[^\n]*same-origin/', $probesMatch[1]));
+    Assert::same(0, preg_match('/upload\/nonexistent-probe\.jpg[^\n]*same-origin[^\n]*404/', $probesMatch[1]));
+}
 
 // -----------------------------------------------------------------------------
-// 3. SEC-008, SEC-009, SEC-022..SEC-025, SEC-037: piwigo-nginx-site hardening & CI E2E anchors
+// 3. SEC-008, SEC-009, SEC-022..SEC-025, SEC-037: Semantic Nginx server{} & location{} verification
 // -----------------------------------------------------------------------------
 
 $nginxConf = file_get_contents($pluginRoot . '/piwigo-nginx-site');
 Assert::type('string', $nginxConf);
 
-$activeLines = array_values(array_filter(
-    preg_split('/\R/', $nginxConf) ?: [],
-    static fn (string $line): bool => !preg_match('/^\s*(?:#|$)/', $line)
-));
-$activeConf = implode("\n", $activeLines);
+/**
+ * Strips Nginx comments outside quoted strings and tokenizes directives & nested blocks.
+ *
+ * @return array{serverDirectives: list<string>, locations: list<array{modifier: string, pattern: string, directives: list<string>, nested: list<array{modifier: string, pattern: string, directives: list<string>}>}>}
+ */
+$parseNginxServer = static function (string $conf): array {
+    // Strip comments outside single/double quotes (regex tokenizer avoids PHP 8.2 JIT 1235 loop OSR bug)
+    $stripped = (string) preg_replace_callback(
+        '/"(?:\\\\.|[^"\\\\])*"|\'(?:\\\\.|[^\'\\\\])*\'|#[^\n]*/s',
+        static fn (array $m): string => $m[0][0] === '#' ? '' : $m[0],
+        $conf
+    );
 
-// CI E2E sed anchors MUST remain intact and `# Standard Piwigo PHP execution` must appear exactly once
-Assert::contains("\tlisten 80;", $activeConf);
-Assert::contains("\tlisten [::]:80;", $activeConf);
-Assert::contains('unix:/run/php-fpm/www.sock', $activeConf);
-Assert::same(1, substr_count($nginxConf, '# Standard Piwigo PHP execution'));
+    // Tokenize into quoted strings, structural punctuation ({, }, ;), and non-delimiter spans
+    preg_match_all('/"(?:\\\\.|[^"\\\\])*"|\'(?:\\\\.|[^\'\\\\])*\'|[{};]|[^"\'{};]+/s', $stripped, $tokMatches);
+    /** @var list<string> $tokens */
+    $tokens = $tokMatches[0];
+    $tokCount = count($tokens);
 
-// http{}-only directives MUST NEVER appear uncommented inside server{}
-Assert::same(0, preg_match('/^\s*(?:log_format|limit_req_zone|map)\b/m', $activeConf));
+    $parseBlock = static function (int $startIdx, bool $expectClose) use ($tokens, $tokCount, &$parseBlock): array {
+        $directives = [];
+        $locations = [];
+        $buf = '';
+        $idx = $startIdx;
 
-// Commented production templates exist: redacted log_format (SEC-024), limit_req_zone (SEC-037),
-// TLS 1.2/1.3 + HTTP->HTTPS redirect + default_server 444 (SEC-023), external upload alias (SEC-025)
+        while ($idx < $tokCount) {
+            $tok = $tokens[$idx];
+            $idx++;
+
+            if ($tok === '}') {
+                if ($expectClose) {
+                    return ['directives' => $directives, 'locations' => $locations, 'nextIdx' => $idx];
+                }
+                continue;
+            }
+
+            if ($tok === ';') {
+                $norm = trim((string) preg_replace('/\s+/', ' ', $buf));
+                if ($norm !== '') {
+                    $directives[] = $norm;
+                }
+                $buf = '';
+                continue;
+            }
+
+            if ($tok === '{') {
+                $header = trim((string) preg_replace('/\s+/', ' ', $buf));
+                $buf = '';
+                $inner = $parseBlock($idx, true);
+                $idx = $inner['nextIdx'];
+                if (preg_match('/^location\s+(?:(=|\^~|~\*|~)\s+)?(.+)$/', $header, $lm) === 1) {
+                    $locations[] = [
+                        'modifier' => $lm[1] !== '' ? $lm[1] : '',
+                        'pattern' => $lm[2],
+                        'directives' => $inner['directives'],
+                        'nested' => $inner['locations'],
+                    ];
+                } elseif ($header === 'server') {
+                    return ['directives' => $inner['directives'], 'locations' => $inner['locations'], 'nextIdx' => $idx];
+                } else {
+                    // e.g. limit_except GET HEAD { deny all; }
+                    $innerNorm = trim(implode('; ', $inner['directives']) . ($inner['directives'] !== [] ? ';' : ''));
+                    $directives[] = $header . ' { ' . $innerNorm . ' }';
+                }
+                continue;
+            }
+
+            $buf .= $tok;
+        }
+
+        if ($expectClose) {
+            throw new \RuntimeException('Unclosed Nginx block');
+        }
+
+        return ['directives' => $directives, 'locations' => $locations, 'nextIdx' => $idx];
+    };
+
+    $parsed = $parseBlock(0, false);
+    return ['serverDirectives' => $parsed['directives'], 'locations' => $parsed['locations']];
+};
+
+$parsedNginx = $parseNginxServer($nginxConf);
+$srvDirs = $parsedNginx['serverDirectives'];
+$locations = $parsedNginx['locations'];
+
+// http{}-only directives MUST NEVER appear active in server{}
+foreach ($srvDirs as $d) {
+    Assert::same(0, preg_match('/^(?:log_format|limit_req_zone|map)\b/', $d), "Invalid server directive: {$d}");
+}
+
+// Server-level listeners, PHP-FPM socket, security & proxy hardening
+Assert::true((bool) array_filter($srvDirs, static fn (string $d): bool => preg_match('/^listen\s+80\b/', $d) === 1));
+Assert::true((bool) array_filter($srvDirs, static fn (string $d): bool => preg_match('/^listen\s+\[::\]:80\b/', $d) === 1));
+Assert::true((bool) array_filter($srvDirs, static fn (string $d): bool => str_starts_with($d, 'set $php_fpm_upstream ')));
+Assert::contains('merge_slashes on', $srvDirs);
+Assert::contains('server_tokens off', $srvDirs);
+Assert::contains('fastcgi_hide_header X-Powered-By', $srvDirs);
+Assert::contains('fastcgi_hide_header X-Content-Type-Options', $srvDirs);
+Assert::contains('fastcgi_hide_header Referrer-Policy', $srvDirs);
+Assert::contains('add_header X-Content-Type-Options "nosniff" always', $srvDirs);
+Assert::contains('add_header X-Frame-Options "SAMEORIGIN" always', $srvDirs);
+Assert::contains('add_header Referrer-Policy "same-origin" always', $srvDirs);
+Assert::contains('disable_symlinks on from=$document_root', $srvDirs);
+
+// Commented production hardening templates exist in piwigo-nginx-site
 Assert::contains('log_format piwigo_redacted', $nginxConf);
 Assert::contains('limit_req_zone $binary_remote_addr zone=pwg_media', $nginxConf);
-Assert::contains('ssl_protocols       TLSv1.2 TLSv1.3;', $nginxConf);
+Assert::contains('TLSv1.2 TLSv1.3', $nginxConf);
 Assert::contains('return 301 https://$host$request_uri;', $nginxConf);
 Assert::contains('return 444;', $nginxConf);
 Assert::contains('location ^~ /_pwg_priv_ext/upload/', $nginxConf);
 
-// SEC-022: merge_slashes on; and dedicated = / ^~ locations for /i.php and /i
-Assert::contains('merge_slashes on;', $activeConf);
-Assert::contains('location = /i.php {', $activeConf);
-Assert::contains('location ^~ /i.php/ {', $activeConf);
-Assert::contains('location = /i {', $activeConf);
-Assert::contains('location ^~ /i/ {', $activeConf);
+// Simulate Nginx location resolution (exact `=` -> longest `^~` or prefix -> first `~`/`~*` regex in order)
+$matchNginxLocation = static function (string $uriPath, array $locList): ?array {
+    $exact = null;
+    $bestPrefix = null;
+    $bestPrefixLen = -1;
+    $regexes = [];
 
-// SEC-023: server_tokens off, fastcgi_hide_header, HTTP_PROXY scrubbing, baseline headers + default.png
-Assert::contains('server_tokens off;', $activeConf);
-Assert::contains('fastcgi_hide_header X-Powered-By;', $activeConf);
-Assert::contains('fastcgi_param HTTP_PROXY      "";', $activeConf);
-Assert::contains('add_header X-Content-Type-Options "nosniff" always;', $activeConf);
-Assert::contains('add_header X-Frame-Options "SAMEORIGIN" always;', $activeConf);
-Assert::contains('add_header Referrer-Policy "same-origin" always;', $activeConf);
+    foreach ($locList as $loc) {
+        $mod = $loc['modifier'];
+        $pat = $loc['pattern'];
+        if ($mod === '=' && $uriPath === $pat) {
+            $exact = $loc;
+            break;
+        }
+        if ($mod === '' || $mod === '^~') {
+            if (str_starts_with($uriPath, $pat) && strlen($pat) > $bestPrefixLen) {
+                $bestPrefix = $loc;
+                $bestPrefixLen = strlen($pat);
+            }
+        } elseif ($mod === '~' || $mod === '~*') {
+            $regexes[] = $loc;
+        }
+    }
 
-// SEC-008: Case-insensitive directory fallback lockdown, plugin lockdown (~*), and PHP handler (~*)
-Assert::contains('location ~* ^/(?:(?:local|install|include|tools|doc|template-extension)(?:/|$)|_data(?:/(?!combined/|i/)|$)) {', $activeConf);
-Assert::contains('location ~* ^/plugins/piwigo_privacy/(?!get\.php$|default\.png$) {', $activeConf);
-Assert::contains('location ~* [^/]\.php(?:/|$) {', $activeConf);
+    if ($exact !== null) {
+        return $exact;
+    }
+    if ($bestPrefix !== null && $bestPrefix['modifier'] === '^~') {
+        return $bestPrefix;
+    }
+    foreach ($regexes as $rl) {
+        $flags = $rl['modifier'] === '~*' ? 'i' : '';
+        if (preg_match('#' . str_replace('#', '\\#', $rl['pattern']) . '#' . $flags, $uriPath) === 1) {
+            return $rl;
+        }
+    }
+    return $bestPrefix;
+};
 
-// Validate SEC-008 case-insensitive directory lockdown regex behavior directly
-$ciDirPattern = '#^/(?:(?:local|install|include|tools|doc|template-extension)(?:/|$)|_data(?:/(?!combined/|i/)|$))#i';
-Assert::same(1, preg_match($ciDirPattern, '/Local/config/database.inc.php'));
-Assert::same(1, preg_match($ciDirPattern, '/_Data/logs/test.txt'));
-Assert::same(1, preg_match($ciDirPattern, '/_Data/templates_c/evil.php'));
-Assert::same(1, preg_match($ciDirPattern, '/Install/db.php'));
-Assert::same(0, preg_match($ciDirPattern, '/_Data/i/upload/2026/a-me.jpg'));
-Assert::same(0, preg_match($ciDirPattern, '/_Data/combined/app.css'));
+$isDeniedLocation = static fn (array $loc): bool => in_array('deny all', $loc['directives'], true) || in_array('return 403', $loc['directives'], true);
+$isGatekeeperLocation = static fn (array $loc): bool => in_array('fastcgi_param SCRIPT_FILENAME $document_root$pwg_get', $loc['directives'], true);
 
-// SEC-037: open_file_cache off, gzip off + Content-Encoding in /_pwg_priv/*, tightened dotfiles,
-// install/upgrade deny, broadened /admin/*.php deny, archive/log/script artifact extensions,
-// limit_except GET HEAD + 1k body limit on media routes (NOT on standard PHP block), Trac #321 $path_info
-Assert::same(3, substr_count($activeConf, 'open_file_cache off;'));
-Assert::same(3, substr_count($activeConf, 'gzip off;'));
-Assert::same(3, substr_count($activeConf, 'add_header Content-Encoding $upstream_http_content_encoding always;'));
-Assert::contains('location ~ /\. {', $activeConf);
-Assert::notContains('well-known/)', $activeConf);
-Assert::contains('location ~* ^/(?:install|upgrade|upgrade_feed)\.php(?:/|$) {', $activeConf);
-Assert::contains('location ~* ^/(?:plugins|themes|language|admin|_data)/.*\.php(?:/|$) {', $activeConf);
-Assert::same(0, preg_match('#^/(?:plugins|themes|language|admin|_data)/.*\.php(?:/|$)#i', '/admin.php'));
-Assert::same(1, preg_match('#^/(?:plugins|themes|language|admin|_data)/.*\.php(?:/|$)#i', '/admin/configuration.php'));
-Assert::contains('|log|ini|sh|gz|bz2|zst|tgz)', $activeConf);
-Assert::contains('limit_except GET HEAD { deny all; }', $activeConf);
-Assert::contains('client_max_body_size 1k;', $activeConf);
-Assert::contains('set $path_info $fastcgi_path_info;', $activeConf);
-Assert::contains('fastcgi_param PATH_INFO       $path_info;', $activeConf);
+// Denied paths (case-sensitive & case-insensitive mounts, dotfiles, internal PHP, artifacts, plugin internals)
+foreach ([
+    '/.htaccess',
+    '/.git/config',
+    '/.env',
+    '/local/config/database.inc.php',
+    '/Local/config/database.inc.php',
+    '/install/db.php',
+    '/Install/db.php',
+    '/include/Config.php',
+    '/tools/create_listing_file.php',
+    '/doc/README',
+    '/template-extension/foo.tpl',
+    '/_data/logs/log_today.txt',
+    '/_Data/logs/test.txt',
+    '/_Data/templates_c/evil.php',
+    '/backup.sql',
+    '/notes.log',
+    '/config.bak',
+    '/script.sh',
+    '/dump.tgz',
+    '/dump.bz2',
+    '/dump.zst',
+    '/dump.gz',
+    '/app.ini',
+    '/test.phpt',
+    '/view.tpl',
+    '/phpstan.neon',
+    '/phpstan.neon.dist',
+    '/composer.lock',
+    '/file~',
+    '/install.php',
+    '/upgrade.php',
+    '/upgrade_feed.php',
+    '/INSTALL.PHP/extra',
+    '/include/common.inc.php',
+    '/include/common.inc.php/pathinfo',
+    '/plugins/other/evil.php',
+    '/themes/modus/evil.php',
+    '/language/en/evil.php',
+    '/admin/configuration.php',
+    '/_data/evil.php',
+    '/plugins/piwigo_privacy/admin.php',
+    '/plugins/piwigo_privacy/piwigo-nginx-site',
+    '/plugins/piwigo_privacy/GET.PHP',
+] as $deniedUri) {
+    $matched = $matchNginxLocation($deniedUri, $locations);
+    Assert::notSame(null, $matched, "No Nginx location matched {$deniedUri}");
+    Assert::true($isDeniedLocation($matched), "Expected Nginx to deny {$deniedUri}, matched {$matched['modifier']} {$matched['pattern']}");
+}
 
-// Ensure standard PHP execution block does NOT restrict POST (ws.php requires POST)
-$phpBlockPos = strpos($activeConf, 'location ~* [^/]\.php(?:/|$) {');
-Assert::true($phpBlockPos !== false);
-$phpBlock = substr($activeConf, (int) $phpBlockPos);
-Assert::notContains('limit_except', $phpBlock);
-Assert::notContains('client_max_body_size 1k', $phpBlock);
+// ACME HTTP-01 challenge stays reachable despite dotfile rule; /admin.php & /ws.php route to standard PHP
+$acmeLoc = $matchNginxLocation('/.well-known/acme-challenge/tok123', $locations);
+Assert::notSame(null, $acmeLoc);
+Assert::false($isDeniedLocation($acmeLoc));
 
-// SEC-025: All 4 hardcoded /plugins/piwigo_privacy/ references explicitly annotated
-Assert::contains('PLUGIN-DIR [1/4]', $nginxConf);
-Assert::contains('PLUGIN-DIR [2/4]', $nginxConf);
-Assert::contains('PLUGIN-DIR [3/4]', $nginxConf);
-Assert::contains('PLUGIN-DIR [4/4]', $nginxConf);
+$combinedLoc = $matchNginxLocation('/_data/combined/', $locations);
+Assert::notSame(null, $combinedLoc);
+Assert::true(in_array('return 403', $combinedLoc['directives'], true));
+$combinedCssLoc = $matchNginxLocation('/_data/combined/app.css', $combinedLoc['nested']);
+Assert::notSame(null, $combinedCssLoc);
+Assert::false($isDeniedLocation($combinedCssLoc));
+$combinedEvilLoc = $matchNginxLocation('/_data/combined/evil.php', $combinedLoc['nested']);
+Assert::same(null, $combinedEvilLoc); // Falls through to parent `return 403`!
+
+// Media & derivative routes (including .css/.log/.php inside /upload/, legacy /<id>/..., and uppercase mounts) MUST route to $pwg_get gatekeeper!
+foreach ([
+    '/upload/2026/photo.jpg',
+    '/upload/2026/trick.css',
+    '/upload/2026/trick.php',
+    '/upload/2026/notes.log',
+    '/galleries/album/pic.png',
+    '/_data/i/upload/2026/photo-me.jpg',
+    '/i.php',
+    '/i.php/upload/2026/photo-me.jpg',
+    '/i',
+    '/i/upload/2026/photo-me.jpg',
+    '/Upload/2026/photo.jpg',
+    '/Galleries/album/pic.png',
+    '/_Data/i/upload/2026/photo-me.jpg',
+    '/I.PHP/upload/2026/photo-me.jpg',
+    '/42/upload/2026/photo.jpg',
+    '/42/_data/i/upload/2026/photo-me.jpg',
+] as $mediaUri) {
+    $matched = $matchNginxLocation($mediaUri, $locations);
+    Assert::notSame(null, $matched, "No Nginx location matched media route {$mediaUri}");
+    Assert::true($isGatekeeperLocation($matched), "Expected {$mediaUri} to route to get.php, got {$matched['modifier']} {$matched['pattern']}");
+    Assert::contains('limit_except GET HEAD { deny all; }', $matched['directives']);
+    Assert::contains('client_max_body_size 1k', $matched['directives']);
+    Assert::contains('fastcgi_param HTTP_PROXY ""', $matched['directives']);
+}
+
+// Direct /plugins/piwigo_privacy/get.php and default.png semantic invariants
+$getPhpLoc = $matchNginxLocation('/plugins/piwigo_privacy/get.php', $locations);
+Assert::notSame(null, $getPhpLoc);
+Assert::same('=', $getPhpLoc['modifier']);
+Assert::contains('limit_except GET HEAD { deny all; }', $getPhpLoc['directives']);
+Assert::contains('client_max_body_size 1k', $getPhpLoc['directives']);
+Assert::contains('fastcgi_param HTTP_PROXY ""', $getPhpLoc['directives']);
+
+$defaultPngLoc = $matchNginxLocation('/plugins/piwigo_privacy/default.png', $locations);
+Assert::notSame(null, $defaultPngLoc);
+Assert::same('=', $defaultPngLoc['modifier']);
+Assert::contains('add_header Cache-Control "private, no-store" always', $defaultPngLoc['directives']);
+Assert::contains('add_header X-Content-Type-Options "nosniff" always', $defaultPngLoc['directives']);
+Assert::contains('add_header X-Frame-Options "SAMEORIGIN" always', $defaultPngLoc['directives']);
+Assert::contains('add_header Referrer-Policy "same-origin" always', $defaultPngLoc['directives']);
+
+// Internal X-Accel-Redirect aliases (/_pwg_priv/upload/, /_pwg_priv/galleries/, /_pwg_priv/_data/i/)
+foreach (['/_pwg_priv/upload/a.jpg', '/_pwg_priv/galleries/a.jpg', '/_pwg_priv/_data/i/a-me.jpg'] as $internalUri) {
+    $intLoc = $matchNginxLocation($internalUri, $locations);
+    Assert::notSame(null, $intLoc);
+    Assert::contains('internal', $intLoc['directives']);
+    Assert::contains('open_file_cache off', $intLoc['directives']);
+    Assert::contains('gzip off', $intLoc['directives']);
+    Assert::contains('add_header X-Frame-Options "SAMEORIGIN" always', $intLoc['directives']);
+    foreach ([
+        '$upstream_http_vary',
+        '$upstream_http_x_content_type_options',
+        '$upstream_http_cross_origin_resource_policy',
+        '$upstream_http_referrer_policy',
+        '$upstream_http_content_security_policy',
+        '$upstream_http_content_encoding',
+    ] as $fwdVar) {
+        Assert::true(
+            (bool) array_filter($intLoc['directives'], static fn (string $d): bool => str_contains($d, $fwdVar)),
+            "Missing {$fwdVar} forwarding in {$intLoc['pattern']}"
+        );
+    }
+}
+
+// Standard PHP execution block (/admin.php, /ws.php) preserves POST and captures $fastcgi_path_info before try_files (Trac #321)
+$phpLoc = $matchNginxLocation('/admin.php', $locations);
+Assert::notSame(null, $phpLoc);
+Assert::false($isGatekeeperLocation($phpLoc));
+Assert::false($isDeniedLocation($phpLoc));
+Assert::false((bool) array_filter($phpLoc['directives'], static fn (string $d): bool => str_starts_with($d, 'limit_except')));
+Assert::notContains('client_max_body_size 1k', $phpLoc['directives']);
+Assert::contains('fastcgi_param HTTP_PROXY ""', $phpLoc['directives']);
+Assert::contains('fastcgi_param PATH_INFO $path_info', $phpLoc['directives']);
+$setPathInfoIdx = array_search('set $path_info $fastcgi_path_info', $phpLoc['directives'], true);
+$tryFilesIdx = null;
+foreach ($phpLoc['directives'] as $idx => $d) {
+    if (str_starts_with($d, 'try_files ')) {
+        $tryFilesIdx = $idx;
+        break;
+    }
+}
+Assert::type('int', $setPathInfoIdx);
+Assert::type('int', $tryFilesIdx);
+Assert::true($setPathInfoIdx < $tryFilesIdx, 'set $path_info $fastcgi_path_info must precede try_files (Nginx Trac #321)');
 
 // -----------------------------------------------------------------------------
 // 4. SEC-026: Plugin-root .htaccess permits ONLY get.php and default.png (Apache 2.2 + 2.4)
@@ -268,11 +686,9 @@ Assert::contains('Deny from all', $rootHtaccess);
 Assert::same(1, preg_match('/<FilesMatch\s+"([^"]+)">/', $rootHtaccess, $htMatch));
 $denyRegex = '#' . $htMatch[1] . '#';
 
-// Allowed plugin-root files
 Assert::same(0, preg_match($denyRegex, 'get.php'));
 Assert::same(0, preg_match($denyRegex, 'default.png'));
 
-// Denied plugin-root files (negative security regressions)
 foreach ([
     '',
     'piwigo-nginx-site',
@@ -294,23 +710,34 @@ foreach ([
 }
 
 // -----------------------------------------------------------------------------
-// 5. SEC-007, SEC-024, SEC-025, INFO-001, INFO-002 & Runtime Baseline in README.md
+// 5. SEC-007, SEC-024, SEC-025 & Apache Perimeter Parity in README.md
 // -----------------------------------------------------------------------------
 
 $readme = file_get_contents($pluginRoot . '/README.md');
 Assert::type('string', $readme);
-Assert::contains('Piwigo >= 16.5.0', $readme);
-Assert::contains('2026-12-31', $readme);
-Assert::contains('<LocationMatch', $readme);
+
+// Verify all internal Markdown #anchor links in README.md resolve to actual headings (GitHub slugification)
+preg_match_all('/^#{1,6}\s+(.+)$/m', $readme, $headingMatches);
+$headingSlugs = [];
+foreach ($headingMatches[1] as $rawHeading) {
+    $slug = strtolower(trim($rawHeading));
+    $slug = (string) preg_replace('/[^\p{L}\p{N}\s_-]/u', '', $slug);
+    $slug = str_replace(' ', '-', $slug);
+    $headingSlugs[] = $slug;
+}
+preg_match_all('/\]\(#([a-z0-9_-]+)\)/', $readme, $anchorMatches);
+Assert::true(count($anchorMatches[1]) > 0, 'Expected internal section anchors in README.md');
+foreach (array_unique($anchorMatches[1]) as $anchor) {
+    Assert::contains($anchor, $headingSlugs, "Broken README.md anchor #{$anchor}");
+}
+
+// Semantic documentation invariants (without brittle exact heading/version strings)
 Assert::contains('AllowOverride', $readme);
 Assert::contains('piwigo_redacted', $readme);
 Assert::contains('piwigo_privacy_debug', $readme);
 Assert::contains('/_pwg_priv_ext/upload/', $readme);
-Assert::contains('PLUGIN-DIR [1/4]', $readme);
 Assert::contains('enabled_high', $readme);
 Assert::contains('mount --bind', $readme);
-Assert::contains('#custom-paths-subfolders-symlinks--log-redaction', $readme);
-Assert::contains('## Custom Paths, Subfolders, Symlinks & Log Redaction', $readme);
 
 // Validate SEC-007 Apache <LocationMatch> directory/media regex extracted directly from README.md
 Assert::same(1, preg_match('/<LocationMatch "(\(\?i\)\^\/[^"]*upload[^"]*)">/', $readme, $lmDirMatch));

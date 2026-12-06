@@ -15,7 +15,9 @@ $GLOBALS['auth_mock'] = [
     'is_guest' => true,
     'status_ok' => true,
     'build_calls' => [],
+    'login_calls' => [],
     'notify_calls' => [],
+    'empty_build_user' => false,
     'valid_keys' => [
         'pkid-20261116-abcdef12345678901234:0123456789abcdef0123456789abcdef01234567' => 1,
         'notifkey1234567890abcdef123456' => 7,
@@ -29,6 +31,7 @@ function pwg_db_real_escape_string(string $s): string { return addslashes($s); }
 function trigger_notify(string $e, mixed ...$args): void { $GLOBALS['auth_mock']['notify_calls'][] = $e; }
 function auth_key_login(string $key, bool $byHeader = false): bool
 {
+    $GLOBALS['auth_mock']['login_calls'][] = [$key, $byHeader];
     if ($key === 'zero_uid_key:secret_value_1234') {
         $GLOBALS['user'] = [];
         return true;
@@ -45,6 +48,9 @@ function auth_key_login(string $key, bool $byHeader = false): bool
 function build_user(int $uid, bool $useCache = true): array
 {
     $GLOBALS['auth_mock']['build_calls'][] = [$uid, $useCache];
+    if (!empty($GLOBALS['auth_mock']['empty_build_user'])) {
+        return [];
+    }
     if ($uid === 1) {
         return [
             'id' => 1,
@@ -359,3 +365,98 @@ $addslashesOut = $runAuthSub(
     . 'echo $p->userId;'
 );
 Assert::same('9', $addslashesOut);
+
+// 8. Edge cases: whitespace-only X-PIWIGO-API, array/whitespace $_GET['auth'], >256-char header, and empty build_user() return
+// 8a. Fresh process scrub checks: whitespace X-PIWIGO-API and array $_GET['auth'] MUST NOT trigger stateless mode or define PWG_API_KEY_REQUEST
+$scrubEdgeOut = $runAuthSub(
+    'require ' . $autoloadAuth . '; '
+    . '$g = ["auth" => ["nested", "array"]]; $p = []; $r = []; $c = ["pwg_id" => "sess99"]; '
+    . '$s = ["HTTP_X_PIWIGO_API" => "   \t\r\n  "]; '
+    . '$res = PiwigoPrivacy\Authenticator::scrubBootstrapSuperglobals($g, $p, $r, $c, $s); '
+    . 'echo json_encode(["key" => $res["statelessAuthKey"], "had" => $res["hadSessionCookie"], "def" => defined("PWG_API_KEY_REQUEST"), "cookie" => $c]);'
+);
+Assert::same(
+    '{"key":null,"had":true,"def":false,"cookie":{"pwg_id":"sess99"}}',
+    $scrubEdgeOut
+);
+
+// 8b. In-process scrub with array & whitespace $_GET['auth'] and whitespace X-PIWIGO-API + handleEarlyUserInit / authenticate
+$gArr = ['auth' => ['array_auth']];
+$pArr = [];
+$rArr = [];
+$cArr = ['pwg_id' => 'sess100'];
+$sWs = ['HTTP_X_PIWIGO_API' => "  \t  "];
+$bootWs = Authenticator::scrubBootstrapSuperglobals($gArr, $pArr, $rArr, $cArr, $sWs);
+Assert::null($bootWs['statelessAuthKey']);
+Assert::true($bootWs['hadSessionCookie']);
+Assert::same(['pwg_id' => 'sess100'], $cArr);
+
+$gWsAuth = ['auth' => "   \t  "];
+$bootWsAuth = Authenticator::scrubBootstrapSuperglobals($gWsAuth, $pArr, $rArr, $cArr, $sWs);
+Assert::null($bootWsAuth['statelessAuthKey']);
+Assert::true($bootWsAuth['hadSessionCookie']);
+
+$GLOBALS['auth_mock']['login_calls'] = [];
+$GLOBALS['auth_mock']['is_admin'] = false;
+$GLOBALS['auth_mock']['is_guest'] = true;
+$GLOBALS['page'] = ['user_use_cache' => true];
+$GLOBALS['user'] = ['id' => 2, 'level' => 0, 'forbidden_categories' => '10'];
+Authenticator::handleEarlyUserInit($sWs);
+$wsUserRef = $GLOBALS['user'];
+$wsPrincipal = Authenticator::authenticate($sWs, $wsUserRef, null, true);
+Assert::same([], $GLOBALS['auth_mock']['login_calls']);
+Assert::same(2, $wsPrincipal->userId);
+Assert::true($wsPrincipal->isGuest);
+
+// 8c. >256-char X-PIWIGO-API header is rejected with 401 before calling auth_key_login() (both direct and via handleEarlyUserInit)
+$tooLongRaw = str_repeat('a', 257);
+$tooLongValidShape = str_repeat('k', 64) . ':' . str_repeat('s', 193); // 258 chars
+foreach ([$tooLongRaw, $tooLongValidShape] as $longHeader) {
+    $GLOBALS['auth_mock']['login_calls'] = [];
+    $longRef = [];
+    Assert::exception(
+        static fn () => Authenticator::authenticate(['HTTP_X_PIWIGO_API' => $longHeader], $longRef),
+        HttpException::class,
+        'Invalid api_key',
+        401
+    );
+    Assert::same([], $GLOBALS['auth_mock']['login_calls']);
+
+    Authenticator::handleEarlyUserInit(['HTTP_X_PIWIGO_API' => $longHeader]);
+    $longEarlyRef = [];
+    Assert::exception(
+        static fn () => Authenticator::authenticate(['HTTP_X_PIWIGO_API' => $longHeader], $longEarlyRef),
+        HttpException::class,
+        'Invalid api_key',
+        401
+    );
+    Assert::same([], $GLOBALS['auth_mock']['login_calls']);
+}
+
+// 8d. Empty build_user() return leaves permissionCacheVerified=false (failing closed downstream) on both stateless login & session rebuild
+$GLOBALS['auth_mock']['empty_build_user'] = true;
+$GLOBALS['auth_mock']['build_calls'] = [];
+$GLOBALS['user'] = [];
+$emptyStatelessRef = [];
+$emptyStatelessPrincipal = Authenticator::authenticate(
+    ['HTTP_X_PIWIGO_API' => 'pkid-20261116-abcdef12345678901234:0123456789abcdef0123456789abcdef01234567'],
+    $emptyStatelessRef
+);
+Assert::same(1, $emptyStatelessPrincipal->userId);
+Assert::same(['id' => 1], $emptyStatelessRef);
+Assert::false($emptyStatelessPrincipal->permissionCacheVerified);
+Assert::same([[1, true], [1, true]], $GLOBALS['auth_mock']['build_calls']);
+
+$GLOBALS['auth_mock']['build_calls'] = [];
+$GLOBALS['auth_mock']['is_admin'] = false;
+$GLOBALS['auth_mock']['is_guest'] = false;
+$GLOBALS['page'] = ['user_use_cache' => false];
+$GLOBALS['user'] = ['id' => 7, 'level' => 4, 'forbidden_categories' => null];
+$emptyRebuildRef = $GLOBALS['user'];
+$emptyRebuildPrincipal = Authenticator::authenticate([], $emptyRebuildRef, null, true);
+Assert::same(7, $emptyRebuildPrincipal->userId);
+Assert::false($emptyRebuildPrincipal->permissionCacheVerified);
+Assert::false($GLOBALS['page']['user_use_cache']);
+Assert::same([[7, true]], $GLOBALS['auth_mock']['build_calls']);
+$GLOBALS['auth_mock']['empty_build_user'] = false;
+
