@@ -395,7 +395,18 @@ final class SqlitePiwigoDb
     {
         $this->queryLog[] = $sql;
         $sqliteSql = $this->translateMysqlSql($sql);
-        $stmt = $this->pdo->query($sqliteSql);
+        try {
+            $stmt = $this->pdo->query($sqliteSql);
+        } catch (\PDOException $e) {
+            throw new \PDOException(
+                $e->getMessage()
+                . ' [sqliteVer=' . (string) $this->pdo->getAttribute(\PDO::ATTR_SERVER_VERSION)
+                . ' | sqliteSql=' . $sqliteSql
+                . ' | rawSql=' . $sql . ']',
+                (int) $e->getCode(),
+                $e
+            );
+        }
         if (!$stmt instanceof \PDOStatement) {
             throw new \RuntimeException('SQLite query did not return a PDOStatement: ' . $sql);
         }
