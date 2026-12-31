@@ -9,16 +9,16 @@
     "packages-dev": [
         {
             "name": "nette/tester",
-            "version": "v2.7.0",
+            "version": "v2.7.1",
             "source": {
                 "type": "git",
                 "url": "https://github.com/nette/tester.git",
-                "reference": "66327711830b5696b091dc019ee2540dbd1cc2fd"
+                "reference": "5656d868dc13643e1e768b9bcd7776d143a495b4"
             },
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/nette/tester/zipball/66327711830b5696b091dc019ee2540dbd1cc2fd",
-                "reference": "66327711830b5696b091dc019ee2540dbd1cc2fd",
+                "url": "https://api.github.com/repos/nette/tester/zipball/5656d868dc13643e1e768b9bcd7776d143a495b4",
+                "reference": "5656d868dc13643e1e768b9bcd7776d143a495b4",
                 "shasum": ""
             },
             "require": {
@@ -77,18 +77,17 @@
             ],
             "support": {
                 "issues": "https://github.com/nette/tester/issues",
-                "source": "https://github.com/nette/tester/tree/v2.7.0"
+                "source": "https://github.com/nette/tester/tree/v2.7.1"
             },
-            "time": "2026-10-26T22:11:38+00:00",
-            "published-time": "2026-10-26T22:24:27+00:00"
+            "time": "2026-12-26T20:42:27+00:00"
         },
         {
             "name": "phpstan/phpstan",
-            "version": "2.3.7",
+            "version": "2.4.1",
             "dist": {
                 "type": "zip",
-                "url": "https://api.github.com/repos/phpstan/phpstan/zipball/90c91c2498849ab8cc4e873864bbf1cb2bf6ea12",
-                "reference": "90c91c2498849ab8cc4e873864bbf1cb2bf6ea12",
+                "url": "https://api.github.com/repos/phpstan/phpstan/zipball/bbf7021779e4d878e07921175373886dc8464944",
+                "reference": "bbf7021779e4d878e07921175373886dc8464944",
                 "shasum": ""
             },
             "require": {
@@ -144,8 +143,7 @@
                     "type": "github"
                 }
             ],
-            "time": "2026-11-19T10:31:11+00:00",
-            "published-time": "2026-11-19T10:31:27+00:00"
+            "time": "2026-12-21T22:18:31+00:00"
         }
     ],
     "aliases": [],
@@ -160,5 +158,5 @@
     "platform-overrides": {
         "php": "8.2.0"
     },
-    "plugin-api-version": "2.11.0"
+    "plugin-api-version": "2.9.0"
 }
