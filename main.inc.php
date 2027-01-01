@@ -4,7 +4,7 @@ declare(strict_types=1);
 /*
 Plugin Name: piwigo_privacy
 Version: 2.0.0
-Description: Keep your Piwigo gallery media private with Nginx X-Accel-Redirect, full i.php derivative access control, and Piwigo 16 support.
+Description: Keep your Piwigo gallery media private with Nginx X-Accel-Redirect, full i.php derivative access control, and Piwigo 16/17 support.
 Plugin URI: https://github.com/rmedranollamas/piwigo_privacy
 Author: Yoni Jah / rmedranollamas
 Author URI: https://github.com/rmedranollamas/piwigo_privacy

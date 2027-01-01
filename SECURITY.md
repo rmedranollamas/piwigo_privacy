@@ -13,9 +13,9 @@ Security fixes are maintained for the current minor release line of `piwigo_priv
 
 `piwigo_privacy` runs inside a Piwigo host installation and relies on the surrounding web server and PHP runtime for perimeter isolation and transport security:
 
-- **Piwigo:** `>= 16.5.0` is required as the minimum security baseline (earlier `16.0.x`–`16.4.x` releases contain known critical and high-severity core vulnerabilities).
-- **PHP:** `2.0.x` currently supports PHP `>= 8.2`, tested in CI against `8.2`, `8.3`, `8.4`, and `8.5`.
-  - **PHP 8.2 End-of-Life Notice:** Upstream PHP `8.2` reaches security end-of-life on **`2026-12-31`**. Production deployments should run an actively security-supported PHP branch (`8.3`, `8.4`, `8.5`, or `8.6`) patched to current upstream or vendor security releases. The plugin's minimum PHP requirement is planned to move to `>= 8.3` after PHP 8.2 EOL, and PHP `8.6` will be added to the CI matrix once `shivammathur/setup-php` publishes a tagged release marking `8.6` stable.
+- **Piwigo:** `>= 16.5.0` (including Piwigo 17.x) is required as the minimum security baseline (earlier `16.0.x`–`16.4.x` releases contain known critical and high-severity core vulnerabilities).
+- **PHP:** `2.0.x` currently supports PHP `>= 8.2`, tested in CI against `8.2`, `8.3`, `8.4`, `8.5`, and `8.6`.
+  - **PHP 8.2 End-of-Life Notice:** Upstream PHP `8.2` reached security end-of-life on **`2026-12-31`**. Production deployments should run an actively security-supported PHP branch (`8.3`, `8.4`, `8.5`, or `8.6`) patched to current upstream or vendor security releases. The plugin's minimum PHP requirement is planned to move to `>= 8.3` after PHP 8.2 EOL.
 - **Web Server & PHP-FPM:** Keep Nginx / Apache and PHP-FPM updated to current security-patched releases, enforce TLS 1.2/1.3, and verify the media perimeter (`/upload/`, `/galleries/`, `/_data/i/`, `/i.php`, `/i`) blocks unauthenticated direct access.
 
 ## Reporting a Vulnerability

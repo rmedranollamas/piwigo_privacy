@@ -1,14 +1,14 @@
 {
   "name": "rmedranollamas/piwigo_privacy",
-  "description": "Privacy and access control plugin for Piwigo with Nginx X-Accel-Redirect, full i.php derivative parity, and Piwigo 16 support",
+  "description": "Privacy and access control plugin for Piwigo with Nginx X-Accel-Redirect, full i.php derivative parity, and Piwigo 16/17 support",
   "type": "piwigo-plugin",
   "license": "GPL-2.0-or-later",
   "require": {
     "php": ">=8.2"
   },
   "require-dev": {
-    "nette/tester": "^2.7.0",
-    "phpstan/phpstan": "^2.3.7"
+    "nette/tester": "^2.7.1",
+    "phpstan/phpstan": "^2.4.1"
   },
   "config": {
     "allow-plugins": false,

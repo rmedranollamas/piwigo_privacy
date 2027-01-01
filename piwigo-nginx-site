@@ -1,4 +1,4 @@
-# Piwigo + piwigo_privacy (2026) — Hardened Production Nginx Server Configuration
+# Piwigo + piwigo_privacy (v2.0.0) — Hardened Production Nginx Server Configuration
 #
 # Key guarantees:
 # - Uses `merge_slashes on;` and regex-immune `=` / `^~` locations on /upload/, /galleries/,
@@ -161,7 +161,7 @@ server {
 	access_log /var/log/nginx/piwigo.access.log;
 	error_log  /var/log/nginx/piwigo.error.log;
 
-	# Adjust to match your patched PHP 8.3+ (PHP 8.2 reaches security EOL 2026-12-31) FPM socket or TCP upstream.
+	# Adjust to match your patched PHP 8.3+ (PHP 8.2 reached security EOL 2026-12-31) FPM socket or TCP upstream.
 	set $php_fpm_upstream unix:/run/php-fpm/www.sock;
 	# Subfolder install (e.g. /piwigo): set $pwg_prefix "/piwigo"; and prefix every annotated location below.
 	set $pwg_prefix       "";

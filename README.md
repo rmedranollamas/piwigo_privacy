@@ -1,11 +1,11 @@
-# `piwigo_privacy` (2026 / v2.0.0)
+# `piwigo_privacy` (v2.0.0)
 
-Privacy and access-control gatekeeper plugin for **Piwigo >= 16.5.0**, **PHP 8.3–8.5** (PHP 8.2 supported until EOL), and **Nginx (`X-Accel-Redirect`)**.
+Privacy and access-control gatekeeper plugin for **Piwigo >= 16.5.0** (including Piwigo 17), **PHP 8.3–8.6** (PHP 8.2 reached security EOL on 2026-12-31), and **Nginx (`X-Accel-Redirect`)**.
 
 Enforces Piwigo user, group, album, privacy-level, HD resolution (`enabled_high`), `Piwigo-private_share`, `pwg_format/`, `piwigo-videojs` companions, `piwigo_lounge`, and `X-PIWIGO-API` permissions on every media file—originals, `pwg_representative` posters, RAW/sidecar formats, and all `i.php` / `_data/i/` derivatives.
 
 > [!IMPORTANT]
-> **Minimum Recommended Runtime Baseline:** Run **Piwigo >= 16.5.0** (earlier 16.0–16.4 releases contain critical `i.php` and `X-PIWIGO-API` security advisories) on a **patched PHP 8.3+** runtime and patched Nginx/PHP-FPM packages. **PHP 8.2 reaches security End-of-Life on `2026-12-31`**—plan upgrades to PHP 8.3+ before deploying to production.
+> **Minimum Recommended Runtime Baseline:** Run **Piwigo >= 16.5.0** (earlier 16.0–16.4 releases contain critical `i.php` and `X-PIWIGO-API` security advisories) on a **patched PHP 8.3+** runtime and patched Nginx/PHP-FPM packages. **PHP 8.2 reached security End-of-Life on `2026-12-31`**—upgrade to PHP 8.3+ before deploying to production.
 
 ## Architecture Overview (v2.0.0)
 

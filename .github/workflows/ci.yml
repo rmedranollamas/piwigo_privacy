@@ -89,9 +89,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # PHP 8.2 reaches security EOL on 2026-12-31 (see SECURITY.md).
-        # PHP 8.6 (GA 2026-11-19) will be added once shivammathur/setup-php tags a release beyond 2.40.0 marking 8.6 stable.
-        php: ['8.2', '8.3', '8.4', '8.5']
+        # PHP 8.2 reached security EOL on 2026-12-31 (see SECURITY.md).
+        php: ['8.2', '8.3', '8.4', '8.5', '8.6']
 
     steps:
       - name: Checkout repository
