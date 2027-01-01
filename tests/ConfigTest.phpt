@@ -159,14 +159,20 @@ Assert::same('_custom_derivs/', $cfgDerivConst->derivativeDir);
 Assert::contains('_custom_derivs', $cfgDerivConst->getAllowedMediaRoots(false));
 
 // Shared autoload.php ignores non-PiwigoPrivacy, empty, null-byte, and traversal class names safely (covers include/autoload.php L14)
+$beforeLoaders = spl_autoload_functions();
 require_once __DIR__ . '/../include/autoload.php';
+$afterLoaders = spl_autoload_functions();
+$pluginLoader = end($afterLoaders);
+Assert::true(count($afterLoaders) === count($beforeLoaders) + 1 && $pluginLoader instanceof \Closure);
+$pluginLoader('UnrelatedVendor\\MissingClass');
+$pluginLoader('PiwigoPrivacy\\');
+$pluginLoader('PiwigoPrivacy\\..\\EvilClass');
+$pluginLoader("PiwigoPrivacy\\Bad\0Class");
+$pluginLoader('PiwigoPrivacy\\NonExistentClass');
 Assert::false(class_exists('UnrelatedVendor\\MissingClass'));
 Assert::false(class_exists('PiwigoPrivacy\\'));
 Assert::false(class_exists('PiwigoPrivacy\\..\\EvilClass'));
 Assert::false(class_exists("PiwigoPrivacy\\Bad\0Class"));
-spl_autoload_call('PiwigoPrivacy\\');
-spl_autoload_call('PiwigoPrivacy\\..\\EvilClass');
-spl_autoload_call("PiwigoPrivacy\\Bad\0Class");
 
 // SEC-034: Cache-Control tokenization (field-qualified private=, x-private, no-store-custom, quoted s-maxage, unclosed quotes)
 Assert::same(
