@@ -42,7 +42,7 @@ $conf['piwigo_privacy_redirect_header'] = 'X-Accel-Redirect';
 5. Visit *Admin -> Plugins -> Piwigo Privacy* and click **Run Perimeter Check** to verify anonymous blocks (`/local/`, `/_data/logs/`, `/admin/include/functions.php/info`, `/plugins/<dir>/include/Config.php`, `/_pwg_priv/upload/probe.jpg`, `/upload/`, `/galleries/`, `/_data/i/`, `/i.php`) and authenticated `get.php` health (`403` with `Cache-Control: private`, `Vary: ... X-PIWIGO-API`, and `X-Content-Type-Options: nosniff`).
 
 > [!NOTE]
-> **Upgrading from v1.x:** Legacy `auth.php` has been removed due to security flaws. Replace old v1.x `location /upload { internal; }` Nginx blocks with the updated [piwigo-nginx-site](piwigo-nginx-site) rules (which use `/_pwg_priv/` `internal;` aliases and `=`/`^~` interception, and no longer require `/_pwg_priv/themes/` or `/_pwg_priv/plugins/` because theme/plugin derivatives always materialize into `_data/i/`).
+> **Upgrading from v1.x:** Legacy `auth.php` has been removed due to security flaws—delete any leftover `auth.php` copy from your Piwigo webroot. Replace old v1.x `location /upload { internal; }` Nginx blocks with the updated [piwigo-nginx-site](piwigo-nginx-site) rules (which use `/_pwg_priv/` `internal;` aliases and `=`/`^~` interception, and no longer require `/_pwg_priv/themes/` or `/_pwg_priv/plugins/` because theme/plugin derivatives always materialize into `_data/i/`). Also replace any symlinks inside `_data/i/`, `galleries/`, or `upload/` with real directories (or bind mounts), since `disable_symlinks on from=$document_root;` rejects symlink traversal with `20: Not a directory`.
 
 ---
 

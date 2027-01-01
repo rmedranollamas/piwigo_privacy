@@ -309,11 +309,25 @@ JS;
         Assert::same('GET', $call['opts']['method'] ?? null);
     }
 
+    $dupNosniffScenario = array_merge($goodScenario, [
+        'omit /piwigo/plugins/piwigo_privacy/get.php' => ['status' => 400, 'headers' => ['Cache-Control' => 'private, no-store', 'Vary' => 'Cookie, X-PIWIGO-API', 'X-Content-Type-Options' => 'nosniff, nosniff']],
+        'same-origin /piwigo/upload/nonexistent-probe.jpg' => ['status' => 403, 'headers' => ['Cache-Control' => 'private, no-store', 'Vary' => 'Cookie, X-PIWIGO-API', 'X-Content-Type-Options' => 'nosniff, nosniff']],
+    ]);
+    $dupNosniffOut = $runProbeJs([
+        'data-root' => '/piwigo/',
+        'data-plugin-dir' => 'piwigo_privacy',
+        'data-internal-prefix' => '/_pwg_priv/',
+        'data-default-redirect' => '0',
+    ], $dupNosniffScenario);
+    Assert::true(str_starts_with($dupNosniffOut['items'][5], '[PASS] '), 'Expected duplicate nosniff to PASS on get.php, got: ' . $dupNosniffOut['items'][5]);
+    Assert::true(str_starts_with($dupNosniffOut['items'][11], '[PASS] '), 'Expected duplicate nosniff to PASS on auth /upload/, got: ' . $dupNosniffOut['items'][11]);
+
     $badScenarios = [
         'auth_404' => ['same-origin /piwigo/upload/nonexistent-probe.jpg' => ['status' => 404, 'headers' => $secHeaders]],
         'auth_missing_vary' => ['same-origin /piwigo/upload/nonexistent-probe.jpg' => ['status' => 403, 'headers' => ['Cache-Control' => 'private', 'Vary' => 'Cookie', 'X-Content-Type-Options' => 'nosniff']]],
         'auth_public_cc' => ['same-origin /piwigo/upload/nonexistent-probe.jpg' => ['status' => 403, 'headers' => ['Cache-Control' => 'public', 'Vary' => 'X-PIWIGO-API', 'X-Content-Type-Options' => 'nosniff']]],
         'auth_missing_nosniff' => ['same-origin /piwigo/upload/nonexistent-probe.jpg' => ['status' => 403, 'headers' => ['Cache-Control' => 'private', 'Vary' => 'X-PIWIGO-API']]],
+        'auth_invalid_nosniff' => ['same-origin /piwigo/upload/nonexistent-probe.jpg' => ['status' => 403, 'headers' => ['Cache-Control' => 'private', 'Vary' => 'X-PIWIGO-API', 'X-Content-Type-Options' => 'nosniff, invalid']]],
     ];
     foreach ($badScenarios as $label => $override) {
         $res = $runProbeJs([
@@ -324,6 +338,9 @@ JS;
         ], array_merge($goodScenario, $override));
         $authItem = $res['items'][count($res['items']) - 1];
         Assert::true(str_starts_with($authItem, '[WARN] '), "Expected WARN for {$label}, got: {$authItem}");
+        if ($label === 'auth_invalid_nosniff') {
+            Assert::contains('X-Content-Type-Options: nosniff', $authItem);
+        }
         $urls = array_column($res['fetchCalls'], 'url');
         Assert::contains('/_pwg_priv/upload/probe.jpg', $urls);
         Assert::notContains('//evil.com/leak/upload/probe.jpg', $urls);

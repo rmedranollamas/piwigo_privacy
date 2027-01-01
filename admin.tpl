@@ -115,15 +115,27 @@
         const res = await fetch(targetUrl, { method: 'GET', credentials: p.credentials, redirect: 'manual' });
         const isOpaqueRedirect = res.type === 'opaqueredirect';
         let passed = (p.allowRedirect && isOpaqueRedirect) || p.allowedStatuses.includes(res.status);
+        let statusDesc = isOpaqueRedirect ? 'HTTP 302 redirect' : ('HTTP ' + res.status);
         if (passed && p.requirePrivateHeaders && !isOpaqueRedirect) {
           const cc = (res.headers.get('Cache-Control') || '').toLowerCase();
           const vary = (res.headers.get('Vary') || '').toLowerCase();
           const nosniff = (res.headers.get('X-Content-Type-Options') || '').toLowerCase().trim();
-          if (!cc.includes('private') || !vary.includes('x-piwigo-api') || nosniff !== 'nosniff') {
+          const nosniffTokens = nosniff.split(',').map((v) => v.trim()).filter(Boolean);
+          const headerIssues = [];
+          if (!cc.includes('private')) {
+            headerIssues.push('Cache-Control: private');
+          }
+          if (!vary.includes('x-piwigo-api')) {
+            headerIssues.push('Vary: X-PIWIGO-API');
+          }
+          if (nosniffTokens.length === 0 || !nosniffTokens.every((v) => v === 'nosniff')) {
+            headerIssues.push('X-Content-Type-Options: nosniff');
+          }
+          if (headerIssues.length > 0) {
             passed = false;
+            statusDesc += ' — missing/invalid headers: ' + headerIssues.join(', ');
           }
         }
-        const statusDesc = isOpaqueRedirect ? 'HTTP 302 redirect' : ('HTTP ' + res.status);
         li.textContent = (passed ? '[PASS] ' : '[WARN] ') + p.label + ' (' + statusDesc + ')';
         li.style.color = passed ? '#1b7f3b' : '#b42318';
       } catch (err) {
