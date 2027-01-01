@@ -190,6 +190,16 @@ server {
 	# Blocks ALL file types (config backups, .sql, watermarks, logs, templates_c).
 	# Subfolder install: prefix every `^~` location below with /piwigo (e.g. `^~ /piwigo/local/`).
 	# ------------------------------------------------------------------
+	# LocalFilesEditor custom CSS MUST remain publicly readable (restricted strictly to .css).
+	# Subfolder install: prefix with /piwigo (e.g. `location ^~ /piwigo/local/css/`).
+	location ^~ /local/css/ {
+		location ~* \.css$ {
+			expires 7d;
+			try_files $uri =404;
+		}
+		return 403;
+	}
+
 	location ^~ /local/ {
 		deny all;
 	}

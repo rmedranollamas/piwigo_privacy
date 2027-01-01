@@ -601,6 +601,15 @@ Assert::false($isDeniedLocation($combinedCssLoc));
 $combinedEvilLoc = $matchNginxLocation('/_data/combined/evil.php', $combinedLoc['nested']);
 Assert::same(null, $combinedEvilLoc); // Falls through to parent `return 403`!
 
+$localCssLoc = $matchNginxLocation('/local/css/', $locations);
+Assert::notSame(null, $localCssLoc);
+Assert::true(in_array('return 403', $localCssLoc['directives'], true));
+$localCssRulesLoc = $matchNginxLocation('/local/css/rules.css', $localCssLoc['nested']);
+Assert::notSame(null, $localCssRulesLoc);
+Assert::false($isDeniedLocation($localCssRulesLoc));
+Assert::same(null, $matchNginxLocation('/local/css/rules.css.bak', $localCssLoc['nested'])); // Falls through to parent `return 403`!
+Assert::same(null, $matchNginxLocation('/local/css/evil.php', $localCssLoc['nested'])); // Falls through to parent `return 403`!
+
 // Media & derivative routes (including .css/.log/.php inside /upload/, legacy /<id>/..., and uppercase mounts) MUST route to $pwg_get gatekeeper!
 foreach ([
     '/upload/2026/photo.jpg',
